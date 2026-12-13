@@ -100,6 +100,7 @@ namespace RaftDirectTransport
             if (!IsServerMode)
             {
                 IsDirectActive = false;
+                CheatSyncManager.ResetToDefaults();
             }
         }
 
@@ -173,6 +174,10 @@ namespace RaftDirectTransport
                     case DirectEventType.DataReceived:
                         HandleIncomingData(net, ev.PeerId, ev.Payload);
                         break;
+
+                    case DirectEventType.CheatSyncReceived:
+                        CheatSyncManager.OnClientCheatSyncReceived(ev.Payload);
+                        break;
                 }
             }
         }
@@ -182,6 +187,7 @@ namespace RaftDirectTransport
             var userId = new Network_UserId(peerId);
             LogInfo($"[DirectTCP] Peer {peerId} joined — sending InitiateResult(Success, {GameManager.GameMode})");
             net.SendP2P(userId, new Message_InitiateConnectionResult(Messages.InitiateResult, InitiateResult.Success, GameManager.GameMode), EP2PSend.k_EP2PSendReliable, NetworkChannel.Channel_Session);
+            CheatSyncManager.SendCurrentStateToPeer(peerId);
             OnPeersChanged?.Invoke();
         }
 
@@ -392,6 +398,10 @@ namespace RaftDirectTransport
         {
             if (!IsDirectActive) return;
             PumpEvents(__instance);
+            if (!IsServerMode)
+            {
+                CheatSyncManager.TickLocalEffects();
+            }
         }
 
         [HarmonyPatch(typeof(Raft_Network), "Platform_LeaveGame")]

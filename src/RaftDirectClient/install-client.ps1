@@ -25,7 +25,10 @@ if (Test-Path $bepSrc) {
 
 $pluginsDir = Join-Path $RaftDir "BepInEx\plugins"
 New-Item -ItemType Directory -Force $pluginsDir | Out-Null
-Copy-Item (Join-Path $here "RaftDirectClient.dll") (Join-Path $pluginsDir "RaftDirectClient.dll") -Force
+Get-ChildItem -Path $here -Filter "*.dll" | ForEach-Object {
+    Copy-Item $_.FullName (Join-Path $pluginsDir $_.Name) -Force
+    Write-Host "[OK] Installed $($_.Name) into $pluginsDir"
+}
 
 $cfgDir = Join-Path $RaftDir "BepInEx\config"
 New-Item -ItemType Directory -Force $cfgDir | Out-Null

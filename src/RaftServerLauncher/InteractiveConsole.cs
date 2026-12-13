@@ -29,7 +29,8 @@ namespace RaftServerLauncher
         private static readonly string[] KnownCommands =
         {
             "help", "status", "code", "list", "save", "say ", "kick ",
-            "pause", "resume", "fps ", "stop", "clear"
+            "pause", "resume", "fps ", "stop", "clear",
+            "wave ", "time ", "weather ", "god ", "heal", "timescale ", "cheat"
         };
 
         public InteractiveConsole(string prompt = "raft> ")
@@ -475,15 +476,18 @@ namespace RaftServerLauncher
 
         private static ConsoleColor? ClassifyLogColor(string line)
         {
-            if (line.Contains("[Error", StringComparison.OrdinalIgnoreCase)
+            if (line.Contains("[PERF] [CRITICAL]", StringComparison.Ordinal)
+                || line.Contains("[Error", StringComparison.OrdinalIgnoreCase)
                 || line.Contains("[Fatal", StringComparison.OrdinalIgnoreCase)
                 || line.Contains("Exception", StringComparison.OrdinalIgnoreCase))
                 return ConsoleColor.Red;
 
-            if (line.Contains("[Warning", StringComparison.OrdinalIgnoreCase))
+            if (line.Contains("[PERF] [HIGH]", StringComparison.Ordinal)
+                || line.Contains("[Warning", StringComparison.OrdinalIgnoreCase))
                 return ConsoleColor.Yellow;
 
-            if (line.Contains("[READY]", StringComparison.Ordinal)
+            if (line.Contains("[PERF] [RECOVERED]", StringComparison.Ordinal)
+                || line.Contains("[READY]", StringComparison.Ordinal)
                 || line.Contains("[CROSSPLAY]", StringComparison.Ordinal))
                 return ConsoleColor.Green;
 

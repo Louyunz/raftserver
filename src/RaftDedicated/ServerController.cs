@@ -1,11 +1,14 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using RaftDirectTransport;
 using Steamworks;
 using UnityEngine;
+using UnityEngine.AzureSky;
 using UnityEngine.SceneManagement;
 
 namespace RaftDedicated
@@ -30,7 +33,26 @@ namespace RaftDedicated
         private bool _manualPause;
         private bool _hostPlayerHidden;
         private bool _isPausedByEmpty;
+        private bool _weatherLocked;
         private DateTime _startedUtc;
+
+        // Logic frame / load monitoring
+        private enum LoadLevel { Normal, High, Critical }
+        private long _perfLastFrameTicks;
+        private long _perfWindowStartTicks;
+        private int _perfWindowFrames;
+        private double _perfWindowMaxFrameMs;
+        private TimeSpan _perfLastCpuTime;
+        private DateTime _perfSuppressUntilUtc = DateTime.MinValue;
+        private DateTime _perfLastAlertUtc = DateTime.MinValue;
+        private int _perfConsecutiveLowWindows;
+        private bool _perfWasPaused;
+        private LoadLevel _loadLevel = LoadLevel.Normal;
+        private double _lastActualFps;
+        private double _lastAvgFrameMs;
+        private double _lastMaxFrameMs;
+        private double _lastCpuCorePct;
+        private double _lastMemMb;
 
         private void Awake()
         {
@@ -106,6 +128,7 @@ namespace RaftDedicated
             }
 
             _state = BootState.Running;
+            ResetPerfMonitor(suppressSeconds: 5.0);
             Plugin.Log.LogInfo("====================================================");
             Plugin.Log.LogInfo($"[READY] Raft Dedicated Server is LIVE!");
             Plugin.Log.LogInfo($"[READY] World: {SaveAndLoad.CurrentGameFileName} | Mode: {GameManager.GameMode}");
@@ -198,6 +221,14 @@ namespace RaftDedicated
                 MaintainHostGhostPlayer();
                 MaintainEmptyPause();
                 HandleAutoSave();
+                MonitorServerPerformance();
+                CheatSyncManager.TickLocalEffects(_manualPause || _isPausedByEmpty);
+                if (_weatherLocked)
+                {
+                    var wm = ComponentManager<WeatherManager>.Value;
+                    if (wm != null && wm.WeatherTimer < 3600f)
+                        wm.WeatherTimer = 99999f;
+                }
             }
 
             _statusWriteTimer += Time.unscaledDeltaTime;
@@ -297,7 +328,7 @@ namespace RaftDedicated
             else if (remoteCount > 0 && _isPausedByEmpty)
             {
                 _isPausedByEmpty = false;
-                Time.timeScale = 1f;
+                Time.timeScale = Mathf.Clamp(CheatSyncManager.State.GameTimeScale, 0.1f, 5f);
                 Plugin.Log.LogInfo($"[Sim] {remoteCount} player(s) online — world simulation resumed.");
                 _statusDirty = true;
             }
@@ -313,6 +344,163 @@ namespace RaftDedicated
             {
                 _autoSaveTimer = 0f;
                 PerformSave();
+            }
+        }
+
+        private void ResetPerfMonitor(double suppressSeconds)
+        {
+            long now = Stopwatch.GetTimestamp();
+            _perfLastFrameTicks = now;
+            _perfWindowStartTicks = now;
+            _perfWindowFrames = 0;
+            _perfWindowMaxFrameMs = 0;
+            _perfConsecutiveLowWindows = 0;
+            _perfSuppressUntilUtc = DateTime.UtcNow.AddSeconds(suppressSeconds);
+            try { _perfLastCpuTime = Process.GetCurrentProcess().TotalProcessorTime; } catch { }
+        }
+
+        private void MonitorServerPerformance()
+        {
+            bool isPaused = Time.timeScale == 0f;
+            if (isPaused)
+            {
+                _perfWasPaused = true;
+                if (_loadLevel != LoadLevel.Normal)
+                {
+                    _loadLevel = LoadLevel.Normal;
+                    _statusDirty = true;
+                }
+                return;
+            }
+
+            if (_perfWasPaused)
+            {
+                _perfWasPaused = false;
+                ResetPerfMonitor(suppressSeconds: 2.0);
+                return;
+            }
+
+            long nowTicks = Stopwatch.GetTimestamp();
+            if (_perfLastFrameTicks == 0)
+            {
+                ResetPerfMonitor(suppressSeconds: 2.0);
+                return;
+            }
+
+            double frameMs = (nowTicks - _perfLastFrameTicks) * 1000.0 / Stopwatch.Frequency;
+            _perfLastFrameTicks = nowTicks;
+
+            DateTime nowUtc = DateTime.UtcNow;
+            if (nowUtc < _perfSuppressUntilUtc)
+            {
+                _perfWindowStartTicks = nowTicks;
+                _perfWindowFrames = 0;
+                _perfWindowMaxFrameMs = 0;
+                try { _perfLastCpuTime = Process.GetCurrentProcess().TotalProcessorTime; } catch { }
+                return;
+            }
+
+            _perfWindowFrames++;
+            if (frameMs > _perfWindowMaxFrameMs)
+                _perfWindowMaxFrameMs = frameMs;
+
+            double windowSec = (nowTicks - _perfWindowStartTicks) / (double)Stopwatch.Frequency;
+            if (windowSec < 2.0) return;
+
+            double actualFps = _perfWindowFrames / windowSec;
+            double avgFrameMs = (windowSec * 1000.0) / Math.Max(1, _perfWindowFrames);
+            double maxFrameMs = _perfWindowMaxFrameMs;
+
+            double cpuCorePct = 0.0;
+            double memMb = GC.GetTotalMemory(false) / (1024.0 * 1024.0);
+            try
+            {
+                var proc = Process.GetCurrentProcess();
+                TimeSpan curCpu = proc.TotalProcessorTime;
+                double cpuDeltaMs = (curCpu - _perfLastCpuTime).TotalMilliseconds;
+                _perfLastCpuTime = curCpu;
+                cpuCorePct = Math.Max(0.0, cpuDeltaMs / (windowSec * 1000.0) * 100.0);
+                memMb = proc.WorkingSet64 / (1024.0 * 1024.0);
+            }
+            catch { }
+
+            _lastActualFps = actualFps;
+            _lastAvgFrameMs = avgFrameMs;
+            _lastMaxFrameMs = maxFrameMs;
+            _lastCpuCorePct = cpuCorePct;
+            _lastMemMb = memMb;
+
+            // Reset sampling window
+            _perfWindowStartTicks = nowTicks;
+            _perfWindowFrames = 0;
+            _perfWindowMaxFrameMs = 0;
+
+            int targetFps = Math.Max(5, Plugin.ServerConfig.TargetFps);
+            double targetFrameMs = 1000.0 / targetFps;
+            double highSpikeMs = Math.Max(220.0, targetFrameMs * 5.0);
+            double critSpikeMs = Math.Max(500.0, targetFrameMs * 10.0);
+
+            bool lowFps = actualFps < targetFps * 0.70;
+            bool critFps = actualFps < targetFps * 0.45;
+            bool highCpu = cpuCorePct >= 95.0 && actualFps < targetFps * 0.85;
+
+            if (lowFps || highCpu)
+                _perfConsecutiveLowWindows++;
+            else
+                _perfConsecutiveLowWindows = 0;
+
+            LoadLevel detected = LoadLevel.Normal;
+            string reason = "";
+
+            if ((critFps && _perfConsecutiveLowWindows >= 2) || maxFrameMs >= critSpikeMs)
+            {
+                detected = LoadLevel.Critical;
+                reason = maxFrameMs >= critSpikeMs ? "严重单帧卡顿" : "逻辑帧率严重下降";
+            }
+            else if (_perfConsecutiveLowWindows >= 2 || maxFrameMs >= highSpikeMs)
+            {
+                detected = LoadLevel.High;
+                if (maxFrameMs >= highSpikeMs) reason = "逻辑帧卡顿峰值";
+                else if (highCpu) reason = "主线程 CPU 负载过高";
+                else reason = "逻辑帧率持续偏低";
+            }
+
+            if (detected != LoadLevel.Normal)
+            {
+                bool escalated = detected > _loadLevel;
+                bool cooldownElapsed = (nowUtc - _perfLastAlertUtc).TotalSeconds >= 10.0;
+
+                if (escalated || cooldownElapsed)
+                {
+                    _perfLastAlertUtc = nowUtc;
+                    string tag = detected == LoadLevel.Critical ? "CRITICAL" : "HIGH";
+                    string msg = $"[PERF] [{tag}] 服务端高负载告警 ({reason}): " +
+                                 $"FPS={actualFps:F1}/{targetFps}, AvgFrame={avgFrameMs:F1}ms, MaxFrame={maxFrameMs:F1}ms, " +
+                                 $"CPU={cpuCorePct:F0}%, Mem={memMb:F0}MB, Players={GetRemotePlayerCount()}";
+                    if (detected == LoadLevel.Critical)
+                        Plugin.Log.LogError(msg);
+                    else
+                        Plugin.Log.LogWarning(msg);
+                }
+
+                if (_loadLevel != detected)
+                {
+                    _loadLevel = detected;
+                    _statusDirty = true;
+                }
+            }
+            else if (_loadLevel != LoadLevel.Normal)
+            {
+                double recoverSpikeMs = Math.Max(150.0, targetFrameMs * 3.5);
+                if (actualFps >= targetFps * 0.85 && maxFrameMs < recoverSpikeMs)
+                {
+                    _loadLevel = LoadLevel.Normal;
+                    _statusDirty = true;
+                    Plugin.Log.LogInfo(
+                        $"[PERF] [RECOVERED] 服务端负载已恢复正常: " +
+                        $"FPS={actualFps:F1}/{targetFps}, AvgFrame={avgFrameMs:F1}ms, MaxFrame={maxFrameMs:F1}ms, " +
+                        $"CPU={cpuCorePct:F0}%, Mem={memMb:F0}MB");
+                }
             }
         }
 
@@ -337,6 +525,7 @@ namespace RaftDedicated
 
             try
             {
+                ResetPerfMonitor(suppressSeconds: 2.5);
                 save.SaveGame(sendRemoteMessage: true);
                 Plugin.Log.LogInfo($"[Save] World '{SaveAndLoad.CurrentGameFileName}' saved successfully.");
                 return $"Saved world '{SaveAndLoad.CurrentGameFileName}'.";
@@ -376,7 +565,9 @@ namespace RaftDedicated
             switch (cmd)
             {
                 case "help":
-                    return "Commands: status, code, list, save, say <msg>, kick <name|id>, pause, resume, fps <5-120>, stop";
+                    return "Server: status, code, list, save, say <msg>, kick <name|id>, pause, resume, fps <5-120>, stop\n" +
+                           "Cheats: wave <amp|calm|normal|storm|tsunami|mega|reset>, time <0-24|day|noon|sunset|night|freeze|unfreeze|speed <n>>, " +
+                           "weather <calm|fog|bigwaves|rain|snow|snowrough|lock|unlock>, god <on|off>, heal, timescale <0.1-5>, cheat";
 
                 case "status":
                 {
@@ -387,7 +578,8 @@ namespace RaftDedicated
                         : $"PlayFab(Code={(string.IsNullOrEmpty(net?.WorldCode) ? "none" : net.WorldCode)})";
                     return $"State={_state} | Transport={transportInfo} | World={SaveAndLoad.CurrentGameFileName} | Mode={GameManager.GameMode} | " +
                            $"RemotePlayers={GetRemotePlayerCount()} | " +
-                           $"Paused={Time.timeScale == 0f} | TargetFPS={GameManager.targetFrameRate} | Uptime={uptime:hh\\:mm\\:ss}";
+                           $"Paused={Time.timeScale == 0f} | FPS={_lastActualFps:F1}/{GameManager.targetFrameRate} (Avg={_lastAvgFrameMs:F1}ms, Max={_lastMaxFrameMs:F1}ms) | " +
+                           $"CPU={_lastCpuCorePct:F0}% | Mem={_lastMemMb:F0}MB | Load={_loadLevel} | Uptime={uptime:hh\\:mm\\:ss}";
                 }
 
                 case "code":
@@ -463,9 +655,9 @@ namespace RaftDedicated
                 case "resume":
                     _manualPause = false;
                     _isPausedByEmpty = false;
-                    Time.timeScale = 1f;
+                    Time.timeScale = Mathf.Clamp(CheatSyncManager.State.GameTimeScale, 0.1f, 5f);
                     _statusDirty = true;
-                    return "Simulation resumed (Time.timeScale = 1).";
+                    return $"Simulation resumed (Time.timeScale = {Time.timeScale:F2}).";
 
                 case "fps":
                 {
@@ -475,6 +667,68 @@ namespace RaftDedicated
                     GameManager.targetFrameRate = fps;
                     Application.targetFrameRate = fps;
                     return $"Target FPS set to {fps}.";
+                }
+
+                case "wave":
+                case "waves":
+                    return ExecuteWaveCommand(arg);
+
+                case "time":
+                    return ExecuteTimeCommand(arg);
+
+                case "weather":
+                    return ExecuteWeatherCommand(arg);
+
+                case "god":
+                {
+                    string v = arg.ToLowerInvariant();
+                    if (string.IsNullOrEmpty(v))
+                        return $"GodModeAll = {(CheatSyncManager.State.GodModeAll ? "ON" : "OFF")} (Usage: god <on|off>)";
+                    if (v == "on" || v == "1" || v == "true")
+                        CheatSyncManager.State.GodModeAll = true;
+                    else if (v == "off" || v == "0" || v == "false")
+                        CheatSyncManager.State.GodModeAll = false;
+                    else
+                        return "Usage: god <on|off>";
+                    CheatSyncManager.BroadcastCurrentState();
+                    Plugin.Log.LogInfo($"[Cheat] GodModeAll set to {CheatSyncManager.State.GodModeAll}");
+                    return $"GodModeAll = {(CheatSyncManager.State.GodModeAll ? "ON (all players invulnerable & full stats)" : "OFF")}";
+                }
+
+                case "heal":
+                {
+                    CheatSyncManager.State.HealPulseCounter++;
+                    CheatSyncManager.BroadcastCurrentState();
+                    Plugin.Log.LogInfo("[Cheat] Broadcasted full heal to all players.");
+                    return "Restored full health, hunger, thirst & oxygen for all players.";
+                }
+
+                case "timescale":
+                {
+                    if (string.IsNullOrWhiteSpace(arg))
+                        return $"GameTimeScale = {CheatSyncManager.State.GameTimeScale:F2}x (Usage: timescale <0.1-5.0>)";
+                    if (!float.TryParse(arg, NumberStyles.Float, CultureInfo.InvariantCulture, out float ts) || ts < 0.1f || ts > 5.0f)
+                        return "Usage: timescale <0.1-5.0> (1.0 = normal)";
+                    CheatSyncManager.State.GameTimeScale = ts;
+                    if (!_manualPause && !_isPausedByEmpty)
+                        Time.timeScale = ts;
+                    CheatSyncManager.BroadcastCurrentState();
+                    Plugin.Log.LogInfo($"[Cheat] GameTimeScale set to {ts:F2}x");
+                    return $"GameTimeScale set to {ts:F2}x (synced to all Direct TCP clients).";
+                }
+
+                case "cheat":
+                case "cheats":
+                {
+                    var st = CheatSyncManager.State;
+                    var sky = ComponentManager<AzureSkyController>.Value;
+                    var wm = ComponentManager<WeatherManager>.Value;
+                    float curHour = sky?.timeOfDay != null ? sky.timeOfDay.hour : 0f;
+                    string weatherStr = wm != null ? wm.GetCurrentWeatherType().ToString() : "unknown";
+                    return $"[Cheats] Wave: Amp={st.WaveAmplitudeMultiplier:F2}x, Wind={st.WaveWindMultiplier:F2}x, Freq={st.WaveFrequencyScale:F2}x | " +
+                           $"Time: {curHour:F2}h (Frozen={st.TimeFrozen}, Speed={st.TimeSpeedMultiplier:F2}x) | " +
+                           $"Weather: {weatherStr} (Locked={_weatherLocked}) | " +
+                           $"GodMode={st.GodModeAll} | TimeScale={st.GameTimeScale:F2}x";
                 }
 
                 case "stop":
@@ -489,6 +743,212 @@ namespace RaftDedicated
                 default:
                     return $"Unknown command '{cmd}'. Type 'help' for commands.";
             }
+        }
+
+        private string ExecuteWaveCommand(string arg)
+        {
+            var st = CheatSyncManager.State;
+            if (string.IsNullOrWhiteSpace(arg) || arg.Equals("status", StringComparison.OrdinalIgnoreCase))
+            {
+                return $"Wave: Amp={st.WaveAmplitudeMultiplier:F2}x, Wind={st.WaveWindMultiplier:F2}x, " +
+                       $"Freq={st.WaveFrequencyScale:F2}x, Horiz={st.WaveHorizontalScale:F2}x\n" +
+                       "Usage: wave <0-15> [wind 0-6] [freq 0.2-4] | wave <calm|normal|storm|tsunami|mega|reset>";
+            }
+
+            string[] tokens = arg.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            string sub = tokens[0].ToLowerInvariant();
+            bool switchToBigWavesWeather = false;
+
+            switch (sub)
+            {
+                case "reset":
+                case "normal":
+                case "default":
+                    st.WaveAmplitudeMultiplier = 1f;
+                    st.WaveWindMultiplier = 1f;
+                    st.WaveFrequencyScale = 1f;
+                    st.WaveHorizontalScale = 1f;
+                    break;
+
+                case "calm":
+                case "flat":
+                    st.WaveAmplitudeMultiplier = 0.08f;
+                    st.WaveWindMultiplier = 0.2f;
+                    st.WaveFrequencyScale = 1f;
+                    st.WaveHorizontalScale = 0.2f;
+                    ComponentManager<WeatherManager>.Value?.SetWeather(UniqueWeatherType.Calm, instant: true);
+                    break;
+
+                case "storm":
+                    st.WaveAmplitudeMultiplier = 2.5f;
+                    st.WaveWindMultiplier = 1.8f;
+                    st.WaveFrequencyScale = 0.9f;
+                    st.WaveHorizontalScale = 1.4f;
+                    switchToBigWavesWeather = true;
+                    break;
+
+                case "super":
+                case "tsunami":
+                    st.WaveAmplitudeMultiplier = 6.0f;
+                    st.WaveWindMultiplier = 2.5f;
+                    st.WaveFrequencyScale = 0.7f;
+                    st.WaveHorizontalScale = 1.8f;
+                    switchToBigWavesWeather = true;
+                    break;
+
+                case "mega":
+                case "extreme":
+                    st.WaveAmplitudeMultiplier = 10.0f;
+                    st.WaveWindMultiplier = 3.2f;
+                    st.WaveFrequencyScale = 0.55f;
+                    st.WaveHorizontalScale = 2.2f;
+                    switchToBigWavesWeather = true;
+                    break;
+
+                default:
+                    if (!float.TryParse(tokens[0], NumberStyles.Float, CultureInfo.InvariantCulture, out float amp) || amp < 0f || amp > 15f)
+                        return "Usage: wave <0-15> [wind 0-6] [freq 0.2-4] | wave <calm|normal|storm|tsunami|mega|reset>";
+                    st.WaveAmplitudeMultiplier = amp;
+                    if (tokens.Length >= 2 && float.TryParse(tokens[1], NumberStyles.Float, CultureInfo.InvariantCulture, out float wind))
+                        st.WaveWindMultiplier = Mathf.Clamp(wind, 0.05f, 6f);
+                    else
+                        st.WaveWindMultiplier = amp > 1f ? Mathf.Clamp(1f + (amp - 1f) * 0.3f, 1f, 3.5f) : Mathf.Clamp(amp, 0.1f, 1f);
+                    if (tokens.Length >= 3 && float.TryParse(tokens[2], NumberStyles.Float, CultureInfo.InvariantCulture, out float freq))
+                        st.WaveFrequencyScale = Mathf.Clamp(freq, 0.2f, 4f);
+                    else
+                        st.WaveFrequencyScale = amp >= 4f ? 0.7f : 1f;
+                    st.WaveHorizontalScale = Mathf.Clamp(amp > 1f ? 1f + (amp - 1f) * 0.15f : amp, 0f, 2.5f);
+                    if (amp >= 2.5f)
+                        switchToBigWavesWeather = true;
+                    break;
+            }
+
+            if (switchToBigWavesWeather)
+            {
+                ComponentManager<WeatherManager>.Value?.SetWeather(UniqueWeatherType.BigWaves, instant: true);
+            }
+
+            CheatSyncManager.BroadcastCurrentState();
+            string msg = $"Wave updated: Amp={st.WaveAmplitudeMultiplier:F2}x, Wind={st.WaveWindMultiplier:F2}x, Freq={st.WaveFrequencyScale:F2}x, Horiz={st.WaveHorizontalScale:F2}x (synced to all clients)";
+            Plugin.Log.LogInfo("[Cheat] " + msg);
+            return msg;
+        }
+
+        private string ExecuteTimeCommand(string arg)
+        {
+            var sky = ComponentManager<AzureSkyController>.Value;
+            if (sky == null || sky.timeOfDay == null)
+                return "AzureSkyController not ready yet.";
+
+            var st = CheatSyncManager.State;
+            if (string.IsNullOrWhiteSpace(arg) || arg.Equals("status", StringComparison.OrdinalIgnoreCase))
+            {
+                return $"Time: {sky.timeOfDay.hour:F2}h | Day={WorldManager.DayCounter} | Frozen={st.TimeFrozen} | Speed={st.TimeSpeedMultiplier:F2}x\n" +
+                       "Usage: time <0-24> | time <dawn|day|noon|sunset|night> | time <freeze|unfreeze> | time speed <0.1-20>";
+            }
+
+            string[] tokens = arg.Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            string sub = tokens[0].ToLowerInvariant();
+
+            switch (sub)
+            {
+                case "freeze":
+                case "lock":
+                    st.TimeFrozen = true;
+                    st.FrozenHour = sky.timeOfDay.hour;
+                    CheatSyncManager.BroadcastCurrentState();
+                    Plugin.Log.LogInfo($"[Cheat] Time frozen at {st.FrozenHour:F2}h");
+                    return $"Time frozen at {st.FrozenHour:F2}h.";
+
+                case "unfreeze":
+                case "unlock":
+                    st.TimeFrozen = false;
+                    CheatSyncManager.BroadcastCurrentState();
+                    Plugin.Log.LogInfo("[Cheat] Time unfrozen.");
+                    return $"Time unfrozen (speed={st.TimeSpeedMultiplier:F2}x).";
+
+                case "speed":
+                {
+                    if (tokens.Length < 2 || !float.TryParse(tokens[1], NumberStyles.Float, CultureInfo.InvariantCulture, out float spd) || spd < 0.05f || spd > 50f)
+                        return "Usage: time speed <0.05-50> (1.0 = normal, 0 = use 'time freeze')";
+                    st.TimeFrozen = false;
+                    st.TimeSpeedMultiplier = spd;
+                    CheatSyncManager.BroadcastCurrentState();
+                    Plugin.Log.LogInfo($"[Cheat] Time speed set to {spd:F2}x");
+                    return $"Day/night speed set to {spd:F2}x.";
+                }
+
+                case "dawn":
+                case "sunrise":
+                    return SetTimeHour(sky, 5.5f);
+                case "day":
+                case "morning":
+                    return SetTimeHour(sky, 8.0f);
+                case "noon":
+                    return SetTimeHour(sky, 12.0f);
+                case "sunset":
+                case "dusk":
+                    return SetTimeHour(sky, 18.5f);
+                case "night":
+                case "midnight":
+                    return SetTimeHour(sky, 23.0f);
+
+                default:
+                    if (!float.TryParse(tokens[0], NumberStyles.Float, CultureInfo.InvariantCulture, out float hour) || hour < 0f || hour > 24f)
+                        return "Usage: time <0-24> | time <dawn|day|noon|sunset|night> | time <freeze|unfreeze> | time speed <0.1-20>";
+                    return SetTimeHour(sky, hour >= 24f ? 0f : hour);
+            }
+        }
+
+        private string SetTimeHour(AzureSkyController sky, float hour)
+        {
+            sky.timeOfDay.GotoTime(hour);
+            if (CheatSyncManager.State.TimeFrozen)
+            {
+                CheatSyncManager.State.FrozenHour = hour;
+                CheatSyncManager.BroadcastCurrentState();
+            }
+            Plugin.Log.LogInfo($"[Cheat] World time set to {hour:F2}h.");
+            return $"World time set to {hour:F2}h (Frozen={CheatSyncManager.State.TimeFrozen}).";
+        }
+
+        private string ExecuteWeatherCommand(string arg)
+        {
+            var wm = ComponentManager<WeatherManager>.Value;
+            if (wm == null) return "WeatherManager not ready yet.";
+
+            if (string.IsNullOrWhiteSpace(arg) || arg.Equals("status", StringComparison.OrdinalIgnoreCase))
+            {
+                return $"Weather: {wm.GetCurrentWeatherType()} | Locked={_weatherLocked}\n" +
+                       "Usage: weather <default|calm|fog|bigwaves|rain|snow|snowrough> | weather <lock|unlock>";
+            }
+
+            string sub = arg.Trim().ToLowerInvariant();
+            if (sub == "lock" || sub == "freeze")
+            {
+                _weatherLocked = true;
+                wm.WeatherTimer = 99999f;
+                Plugin.Log.LogInfo($"[Cheat] Weather locked at {wm.GetCurrentWeatherType()}.");
+                return $"Weather locked at {wm.GetCurrentWeatherType()}.";
+            }
+            if (sub == "unlock" || sub == "unfreeze")
+            {
+                _weatherLocked = false;
+                wm.WeatherTimer = 300f;
+                Plugin.Log.LogInfo("[Cheat] Weather unlocked.");
+                return "Weather unlocked.";
+            }
+
+            if (sub == "storm") sub = "bigwaves";
+            if (Enum.TryParse<UniqueWeatherType>(sub, ignoreCase: true, out var wt))
+            {
+                wm.SetWeather(wt, instant: true);
+                if (_weatherLocked) wm.WeatherTimer = 99999f;
+                Plugin.Log.LogInfo($"[Cheat] Weather set to {wt}.");
+                return $"Weather changed to {wt} (Locked={_weatherLocked}).";
+            }
+
+            return "Unknown weather. Available: default, calm, fog, bigwaves (storm), rain, snow, snowrough, lock, unlock";
         }
 
         private IEnumerator GracefulShutdown()
@@ -565,6 +1025,12 @@ namespace RaftDedicated
                 sb.Append($"  \"remotePlayers\": {remotePlayers},\n");
                 sb.Append($"  \"paused\": {(Time.timeScale == 0f ? "true" : "false")},\n");
                 sb.Append($"  \"targetFps\": {GameManager.targetFrameRate},\n");
+                sb.Append($"  \"actualFps\": {_lastActualFps.ToString("F1", CultureInfo.InvariantCulture)},\n");
+                sb.Append($"  \"avgFrameMs\": {_lastAvgFrameMs.ToString("F1", CultureInfo.InvariantCulture)},\n");
+                sb.Append($"  \"maxFrameMs\": {_lastMaxFrameMs.ToString("F1", CultureInfo.InvariantCulture)},\n");
+                sb.Append($"  \"cpuCorePct\": {_lastCpuCorePct.ToString("F0", CultureInfo.InvariantCulture)},\n");
+                sb.Append($"  \"memoryMb\": {_lastMemMb.ToString("F0", CultureInfo.InvariantCulture)},\n");
+                sb.Append($"  \"loadLevel\": \"{_loadLevel.ToString().ToLowerInvariant()}\",\n");
                 sb.Append($"  \"savePath\": \"{EscapeJson(SaveAndLoad.WorldPath ?? "")}\",\n");
                 sb.Append($"  \"updatedUtc\": \"{DateTime.UtcNow:O}\"\n");
                 sb.Append("}\n");

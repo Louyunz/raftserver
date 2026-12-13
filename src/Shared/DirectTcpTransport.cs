@@ -25,7 +25,8 @@ namespace RaftDirectTransport
         ServerPeerDisconnected,
         ClientHandshakeCompleted,
         ClientDisconnected,
-        DataReceived
+        DataReceived,
+        CheatSyncReceived
     }
 
     public struct DirectTransportEvent
@@ -49,6 +50,7 @@ namespace RaftDirectTransport
         private const byte FrameServerHello = 0x02;
         private const byte FrameGameData = 0x03;
         private const byte FrameKeepAlive = 0x04;
+        private const byte FrameCheatSync = 0x05;
 
         private sealed class PeerConnection
         {
@@ -158,6 +160,20 @@ namespace RaftDirectTransport
                 if (excludePeerId.HasValue && kv.Key == excludePeerId.Value) continue;
                 SendFrameSafe(kv.Value, FrameGameData, lz4Payload);
             }
+        }
+
+        public void SendCheatSyncToPeer(ulong peerId, byte[] payload)
+        {
+            if (!_running || !IsServer || payload == null || payload.Length == 0) return;
+            if (_peers.TryGetValue(peerId, out var peer))
+                SendFrameSafe(peer, FrameCheatSync, payload);
+        }
+
+        public void BroadcastCheatSync(byte[] payload)
+        {
+            if (!_running || !IsServer || payload == null || payload.Length == 0) return;
+            foreach (var kv in _peers)
+                SendFrameSafe(kv.Value, FrameCheatSync, payload);
         }
 
         public void DisconnectPeer(ulong peerId)
@@ -421,6 +437,15 @@ namespace RaftDirectTransport
                         _events.Enqueue(new DirectTransportEvent
                         {
                             Type = DirectEventType.DataReceived,
+                            PeerId = hostId,
+                            Payload = data
+                        });
+                    }
+                    else if (frameType == FrameCheatSync)
+                    {
+                        _events.Enqueue(new DirectTransportEvent
+                        {
+                            Type = DirectEventType.CheatSyncReceived,
                             PeerId = hostId,
                             Payload = data
                         });

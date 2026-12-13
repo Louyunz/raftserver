@@ -458,6 +458,7 @@ namespace RaftServerLauncher
                 if (reply.StartsWith("ERROR:", StringComparison.OrdinalIgnoreCase))
                 {
                     reply = "Server commands (available once booted): status, code, list, save, say <msg>, kick <name|id>, pause, resume, fps <5-120>, stop\n"
+                          + "Cheat commands: wave <amp|calm|normal|storm|tsunami|mega|reset>, time <0-24|day|noon|sunset|night|freeze|unfreeze|speed <n>>, weather <calm|fog|bigwaves|rain|snow|lock|unlock>, god <on|off>, heal, timescale <0.1-5>, cheat\n"
                           + localHint;
                 }
                 else
