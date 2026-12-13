@@ -4,7 +4,7 @@ services:
       context: ..
       dockerfile: docker/Dockerfile
     container_name: raft-dedicated
-    restart: unless-stopped
+    restart: on-failure
     stdin_open: true
     tty: true
     environment:

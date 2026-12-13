@@ -513,6 +513,13 @@ namespace RaftDedicated
 
             yield return new WaitForSecondsRealtime(1.5f);
 
+            try
+            {
+                if (DirectTransportManager.IsDirectActive)
+                    DirectTransportManager.StopDirectSession();
+            }
+            catch { }
+
             var net = ComponentManager<Raft_Network>.Value;
             if (net != null)
             {
@@ -523,9 +530,14 @@ namespace RaftDedicated
                 catch { }
             }
 
+            _cmdServer?.Dispose();
             Plugin.Log.LogInfo("[Shutdown] Exiting Raft process.");
             WriteStatusFile("stopped");
             Application.Quit();
+
+            // Fallback in case Unity batchmode/Wine hangs after Application.Quit()
+            yield return new WaitForSecondsRealtime(2f);
+            Environment.Exit(0);
         }
 
         private void WriteStatusFile(string state)

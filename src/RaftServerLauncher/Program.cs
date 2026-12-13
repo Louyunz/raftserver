@@ -191,12 +191,13 @@ namespace RaftServerLauncher
                         cfg,
                         cts.Token,
                         ui => activeUi = ui,
-                        proc => activeProc = proc);
+                        proc => activeProc = proc,
+                        () => shutdownRequested = true);
                     activeUi = null;
                     activeProc = null;
                     Console.WriteLine($"[Launcher] Raft process exited with code {exitCode}.");
                     if (shutdownRequested || cts.IsCancellationRequested || !cfg.AutoRestart)
-                        return exitCode;
+                        return shutdownRequested ? 0 : exitCode;
 
                     Console.WriteLine("[Launcher] AutoRestart enabled — restarting in 5 seconds...");
                     try { await Task.Delay(5000, cts.Token); } catch { break; }
@@ -273,7 +274,8 @@ namespace RaftServerLauncher
             LauncherConfig cfg,
             CancellationToken ct,
             Action<InteractiveConsole> setActiveUi = null,
-            Action<Process> setActiveProc = null)
+            Action<Process> setActiveProc = null,
+            Action onGracefulStopRequested = null)
         {
             string logDir = Path.Combine(cfg.GameDir, "BepInEx");
             string bepLog = Path.Combine(logDir, "LogOutput.log");
@@ -375,8 +377,32 @@ namespace RaftServerLauncher
 
             using var sessionCts = new CancellationTokenSource();
             var tailTask = TailLogAsync(bepLog, initialLogOffset, ui, sessionCts.Token);
+            bool stopWatchdogStarted = false;
+
+            void NotifyStopAccepted()
+            {
+                onGracefulStopRequested?.Invoke();
+                if (!stopWatchdogStarted)
+                {
+                    stopWatchdogStarted = true;
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await Task.Delay(TimeSpan.FromSeconds(20), sessionCts.Token);
+                            if (!proc.HasExited)
+                            {
+                                ui.WriteSystemLine("[Launcher] Raft process did not exit within 20s after 'stop' — forcing termination...", ConsoleColor.Red);
+                                proc.Kill(entireProcessTree: true);
+                            }
+                        }
+                        catch { }
+                    });
+                }
+            }
+
             var consoleTask = ui.RunInputLoopAsync(
-                cmd => ExecuteInteractiveCommandAsync(cfg.ControlPort, cmd, ui, sessionCts.Token),
+                cmd => ExecuteInteractiveCommandAsync(cfg.ControlPort, cmd, ui, sessionCts.Token, NotifyStopAccepted),
                 sessionCts.Token);
 
             await proc.WaitForExitAsync();
@@ -384,16 +410,38 @@ namespace RaftServerLauncher
             await Task.Delay(250);
             sessionCts.Cancel();
 
+            // Also detect graceful stop triggered externally (e.g. via --send "stop")
+            if (IsGracefulStopStatus(statusFile))
+            {
+                onGracefulStopRequested?.Invoke();
+            }
+
             try { await Task.WhenAny(Task.WhenAll(tailTask, consoleTask), Task.Delay(600)); } catch { }
             ui.HidePrompt();
             return proc.ExitCode;
+        }
+
+        private static bool IsGracefulStopStatus(string statusFile)
+        {
+            try
+            {
+                if (string.IsNullOrWhiteSpace(statusFile) || !File.Exists(statusFile)) return false;
+                string json = File.ReadAllText(statusFile, Encoding.UTF8);
+                return json.Contains("\"state\": \"stopped\"", StringComparison.OrdinalIgnoreCase)
+                    || json.Contains("\"state\": \"shutting_down\"", StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static async Task<bool> ExecuteInteractiveCommandAsync(
             int controlPort,
             string cmd,
             InteractiveConsole ui,
-            CancellationToken ct)
+            CancellationToken ct,
+            Action onStopAccepted = null)
         {
             if (cmd.Equals("clear", StringComparison.OrdinalIgnoreCase)
                 || cmd.Equals("cls", StringComparison.OrdinalIgnoreCase))
@@ -419,6 +467,15 @@ namespace RaftServerLauncher
             }
 
             ui.WriteCommandResult(cmd, reply);
+
+            bool isStopCmd = cmd.Equals("stop", StringComparison.OrdinalIgnoreCase)
+                || cmd.Equals("quit", StringComparison.OrdinalIgnoreCase)
+                || cmd.Equals("shutdown", StringComparison.OrdinalIgnoreCase);
+            if (isStopCmd && !reply.StartsWith("ERROR:", StringComparison.OrdinalIgnoreCase))
+            {
+                onStopAccepted?.Invoke();
+            }
+
             return true;
         }
 
