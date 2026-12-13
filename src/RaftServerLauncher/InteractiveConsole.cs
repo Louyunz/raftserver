@@ -30,7 +30,7 @@ namespace RaftServerLauncher
         {
             "help", "status", "code", "list", "save", "say ", "kick ",
             "pause", "resume", "fps ", "stop", "clear",
-            "wave ", "time ", "weather ", "god ", "heal", "timescale ", "cheat"
+            "wave ", "time ", "weather ", "god ", "heal", "timescale ", "cheat", "admin "
         };
 
         public InteractiveConsole(string prompt = "raft> ")

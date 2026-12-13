@@ -34,6 +34,8 @@ namespace RaftDedicated
         private bool _hostPlayerHidden;
         private bool _isPausedByEmpty;
         private bool _weatherLocked;
+        private readonly HashSet<ulong> _adminSteamIds = new HashSet<ulong>();
+        private string _adminsFilePath;
         private DateTime _startedUtc;
 
         // Logic frame / load monitoring
@@ -57,6 +59,9 @@ namespace RaftDedicated
         private void Awake()
         {
             _startedUtc = DateTime.UtcNow;
+            LoadAdmins();
+            CheatSyncManager.IsAdminResolver = IsAdmin;
+            CheatSyncManager.OnServerCheatCommand = HandleClientCheatCommand;
             _cmdServer = new CommandServer(Plugin.ServerConfig.ControlPort);
             _cmdServer.Start();
             WriteStatusFile("initializing");
@@ -565,7 +570,7 @@ namespace RaftDedicated
             switch (cmd)
             {
                 case "help":
-                    return "Server: status, code, list, save, say <msg>, kick <name|id>, pause, resume, fps <5-120>, stop\n" +
+                    return "Server: status, code, list, save, say <msg>, kick <name|id>, pause, resume, fps <5-120>, admin <list|add|remove>, stop\n" +
                            "Cheats: wave <amp|calm|normal|storm|tsunami|mega|reset>, time <0-24|day|noon|sunset|night|freeze|unfreeze|speed <n>>, " +
                            "weather <calm|fog|bigwaves|rain|snow|snowrough|lock|unlock>, god <on|off>, heal, timescale <0.1-5>, cheat";
 
@@ -678,6 +683,10 @@ namespace RaftDedicated
 
                 case "weather":
                     return ExecuteWeatherCommand(arg);
+
+                case "admin":
+                case "admins":
+                    return ExecuteAdminCommand(arg);
 
                 case "god":
                 {
@@ -949,6 +958,208 @@ namespace RaftDedicated
             }
 
             return "Unknown weather. Available: default, calm, fog, bigwaves (storm), rain, snow, snowrough, lock, unlock";
+        }
+
+        private void LoadAdmins()
+        {
+            _adminSteamIds.Clear();
+            ParseAdminIdList(Plugin.ServerConfig?.AdminSteamIds);
+
+            try
+            {
+                string cfgDir = Path.Combine(BepInEx.Paths.BepInExRootPath, "config");
+                Directory.CreateDirectory(cfgDir);
+                _adminsFilePath = Path.Combine(cfgDir, "raft_admins.txt");
+                if (File.Exists(_adminsFilePath))
+                {
+                    foreach (string line in File.ReadAllLines(_adminsFilePath, Encoding.UTF8))
+                    {
+                        string trimmed = line.Trim();
+                        if (string.IsNullOrEmpty(trimmed) || trimmed.StartsWith("#")) continue;
+                        ParseAdminIdList(trimmed);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"[Admin] Failed to load raft_admins.txt: {ex.Message}");
+            }
+
+            Plugin.Log.LogInfo($"[Admin] Loaded {_adminSteamIds.Count} admin SteamID(s).");
+        }
+
+        private void ParseAdminIdList(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            foreach (string token in raw.Split(new[] { ',', ';', ' ', '\t', '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (ulong.TryParse(token.Trim(), out ulong id) && id > 0)
+                    _adminSteamIds.Add(id);
+            }
+        }
+
+        private void SaveAdminsFile()
+        {
+            if (string.IsNullOrEmpty(_adminsFilePath)) return;
+            try
+            {
+                var lines = new List<string> { "# RaftDedicated Admin SteamID64 list (one per line)" };
+                foreach (ulong id in _adminSteamIds)
+                    lines.Add(id.ToString());
+                File.WriteAllLines(_adminsFilePath, lines, new UTF8Encoding(false));
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"[Admin] Failed to save raft_admins.txt: {ex.Message}");
+            }
+        }
+
+        private bool IsAdmin(ulong steamId)
+        {
+            return steamId > 0 && _adminSteamIds.Contains(steamId);
+        }
+
+        private string HandleClientCheatCommand(ulong peerId, string line)
+        {
+            if (!IsAdmin(peerId))
+            {
+                Plugin.Log.LogWarning($"[Admin] Denied cheat command from non-admin SteamID {peerId}: '{line}'");
+                return "Permission denied: you are not a server admin.";
+            }
+
+            string[] parts = line.Split(new[] { ' ' }, 2, StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 0) return "";
+            string cmd = parts[0].ToLowerInvariant();
+
+            switch (cmd)
+            {
+                case "wave":
+                case "waves":
+                case "time":
+                case "weather":
+                case "god":
+                case "heal":
+                case "timescale":
+                case "cheat":
+                case "cheats":
+                case "admin":
+                case "admins":
+                case "list":
+                case "status":
+                case "save":
+                    Plugin.Log.LogInfo($"[Admin:{peerId}] Executed: {line}");
+                    return ExecuteCommand(line);
+                default:
+                    return $"Command '{cmd}' is not allowed from remote client.";
+            }
+        }
+
+        private bool TryResolvePlayerSteamId(string target, out ulong steamId, out string playerName)
+        {
+            steamId = 0;
+            playerName = null;
+            if (string.IsNullOrWhiteSpace(target)) return false;
+
+            string t = target.Trim();
+            if (ulong.TryParse(t, out ulong parsedId) && parsedId >= 76561190000000000UL)
+            {
+                steamId = parsedId;
+                var net = ComponentManager<Raft_Network>.Value;
+                if (net?.remoteUsers != null)
+                {
+                    foreach (var kv in net.remoteUsers)
+                    {
+                        if (kv.Value != null && !kv.Value.IsLocalPlayer && kv.Key.Id == parsedId)
+                        {
+                            playerName = kv.Value.visualName;
+                            break;
+                        }
+                    }
+                }
+                return true;
+            }
+
+            var network = ComponentManager<Raft_Network>.Value;
+            if (network?.remoteUsers != null)
+            {
+                foreach (var kv in network.remoteUsers)
+                {
+                    if (kv.Value == null || kv.Value.IsLocalPlayer) continue;
+                    if (string.Equals(kv.Value.visualName, t, StringComparison.OrdinalIgnoreCase))
+                    {
+                        steamId = kv.Key.Id;
+                        playerName = kv.Value.visualName;
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private string ExecuteAdminCommand(string arg)
+        {
+            if (string.IsNullOrWhiteSpace(arg) || arg.Equals("list", StringComparison.OrdinalIgnoreCase))
+            {
+                if (_adminSteamIds.Count == 0)
+                    return "No admins configured. Use: admin add <SteamID64|PlayerName>";
+
+                var net = ComponentManager<Raft_Network>.Value;
+                var sb = new StringBuilder();
+                sb.AppendLine($"Admins ({_adminSteamIds.Count}):");
+                foreach (ulong id in _adminSteamIds)
+                {
+                    string onlineName = null;
+                    if (net?.remoteUsers != null)
+                    {
+                        foreach (var kv in net.remoteUsers)
+                        {
+                            if (kv.Value != null && !kv.Value.IsLocalPlayer && kv.Key.Id == id)
+                            {
+                                onlineName = kv.Value.visualName;
+                                break;
+                            }
+                        }
+                    }
+                    sb.AppendLine(onlineName != null ? $"  - {id} ({onlineName} [ONLINE])" : $"  - {id}");
+                }
+                return sb.ToString().TrimEnd();
+            }
+
+            string[] tokens = arg.Split(new[] { ' ' }, 2, StringSplitOptions.RemoveEmptyEntries);
+            string sub = tokens[0].ToLowerInvariant();
+            string target = tokens.Length > 1 ? tokens[1].Trim() : "";
+
+            if (sub == "add")
+            {
+                if (string.IsNullOrWhiteSpace(target))
+                    return "Usage: admin add <SteamID64|OnlinePlayerName>";
+                if (!TryResolvePlayerSteamId(target, out ulong id, out string name))
+                    return $"Could not resolve '{target}' to a valid SteamID64 or online player.";
+
+                bool added = _adminSteamIds.Add(id);
+                SaveAdminsFile();
+                CheatSyncManager.BroadcastCurrentState();
+                string label = name != null ? $"{name} ({id})" : id.ToString();
+                Plugin.Log.LogInfo($"[Admin] Added admin: {label}");
+                return added ? $"Added admin: {label} (F9 panel unlocked immediately if online)." : $"{label} is already an admin.";
+            }
+
+            if (sub == "remove" || sub == "del" || sub == "rm")
+            {
+                if (string.IsNullOrWhiteSpace(target))
+                    return "Usage: admin remove <SteamID64|OnlinePlayerName>";
+                if (!TryResolvePlayerSteamId(target, out ulong id, out string name))
+                    return $"Could not resolve '{target}' to a valid SteamID64 or online player.";
+
+                bool removed = _adminSteamIds.Remove(id);
+                SaveAdminsFile();
+                CheatSyncManager.BroadcastCurrentState();
+                string label = name != null ? $"{name} ({id})" : id.ToString();
+                Plugin.Log.LogInfo($"[Admin] Removed admin: {label}");
+                return removed ? $"Removed admin: {label}." : $"{label} is not an admin.";
+            }
+
+            return "Usage: admin <list | add <SteamID64|PlayerName> | remove <SteamID64|PlayerName>>";
         }
 
         private IEnumerator GracefulShutdown()

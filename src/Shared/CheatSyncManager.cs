@@ -23,6 +23,7 @@ namespace RaftDirectTransport
         public bool GodModeAll = false;
         public int HealPulseCounter = 0;
         public float GameTimeScale = 1f;
+        public bool IsAdmin = false;
 
         public bool IsDefaultWaves =>
             Mathf.Approximately(WaveAmplitudeMultiplier, 1f)
@@ -30,11 +31,11 @@ namespace RaftDirectTransport
             && Mathf.Approximately(WaveFrequencyScale, 1f)
             && Mathf.Approximately(WaveHorizontalScale, 1f);
 
-        public byte[] ToBytes()
+        public byte[] ToBytes(bool isAdminForPeer)
         {
             using var ms = new MemoryStream(64);
             using var bw = new BinaryWriter(ms);
-            bw.Write((byte)1); // schema version
+            bw.Write((byte)2); // schema version 2 (+IsAdmin)
             bw.Write(WaveAmplitudeMultiplier);
             bw.Write(WaveWindMultiplier);
             bw.Write(WaveFrequencyScale);
@@ -45,6 +46,7 @@ namespace RaftDirectTransport
             bw.Write(GodModeAll);
             bw.Write(HealPulseCounter);
             bw.Write(GameTimeScale);
+            bw.Write(isAdminForPeer);
             return ms.ToArray();
         }
 
@@ -54,9 +56,9 @@ namespace RaftDirectTransport
             using var ms = new MemoryStream(data);
             using var br = new BinaryReader(ms);
             byte ver = br.ReadByte();
-            if (ver != 1) return null;
+            if (ver != 1 && ver != 2) return null;
 
-            return new CheatWorldState
+            var s = new CheatWorldState
             {
                 WaveAmplitudeMultiplier = br.ReadSingle(),
                 WaveWindMultiplier = br.ReadSingle(),
@@ -69,6 +71,9 @@ namespace RaftDirectTransport
                 HealPulseCounter = br.ReadInt32(),
                 GameTimeScale = br.ReadSingle()
             };
+            if (ver >= 2 && ms.Position < ms.Length)
+                s.IsAdmin = br.ReadBoolean();
+            return s;
         }
     }
 
@@ -93,6 +98,10 @@ namespace RaftDirectTransport
         private static readonly FieldInfo F_HorizontalDisplacementScale = AccessTools.Field(typeof(WaterProfileData), "_HorizontalDisplacementScale");
 
         public static CheatWorldState State { get; private set; } = new CheatWorldState();
+        public static Func<ulong, bool> IsAdminResolver;
+        public static Func<ulong, string, string> OnServerCheatCommand;
+        public static string LastServerReply { get; private set; } = "";
+        public static bool LocalIsAdmin => State != null && State.IsAdmin;
 
         private static readonly Dictionary<int, BaselineWaterData> _waterBaselines = new Dictionary<int, BaselineWaterData>();
         private static WaterProfileBlend _cachedBlend;
@@ -114,7 +123,11 @@ namespace RaftDirectTransport
             if (DirectTransportManager.IsDirectActive && DirectTransportManager.IsServerMode
                 && DirectTransportManager.Transport != null && DirectTransportManager.Transport.IsRunning)
             {
-                DirectTransportManager.Transport.BroadcastCheatSync(State.ToBytes());
+                foreach (ulong peerId in DirectTransportManager.Transport.GetConnectedPeerIds())
+                {
+                    bool isAdmin = IsAdminResolver != null && IsAdminResolver(peerId);
+                    DirectTransportManager.Transport.SendCheatSyncToPeer(peerId, State.ToBytes(isAdmin));
+                }
             }
         }
 
@@ -123,8 +136,53 @@ namespace RaftDirectTransport
             if (DirectTransportManager.IsDirectActive && DirectTransportManager.IsServerMode
                 && DirectTransportManager.Transport != null && DirectTransportManager.Transport.IsRunning)
             {
-                DirectTransportManager.Transport.SendCheatSyncToPeer(peerId, State.ToBytes());
+                bool isAdmin = IsAdminResolver != null && IsAdminResolver(peerId);
+                DirectTransportManager.Transport.SendCheatSyncToPeer(peerId, State.ToBytes(isAdmin));
             }
+        }
+
+        public static void SendClientCheatCommand(string command)
+        {
+            if (string.IsNullOrWhiteSpace(command)) return;
+            if (!DirectTransportManager.IsDirectActive || DirectTransportManager.IsServerMode
+                || DirectTransportManager.Transport == null || !DirectTransportManager.Transport.IsRunning)
+            {
+                LastServerReply = "Not connected to a Direct TCP server.";
+                return;
+            }
+            byte[] payload = System.Text.Encoding.UTF8.GetBytes(command.Trim());
+            DirectTransportManager.Transport.SendCheatCommandToServer(payload);
+        }
+
+        public static void HandleServerCheatCommand(ulong peerId, byte[] payload)
+        {
+            if (payload == null || payload.Length == 0) return;
+            string cmd = System.Text.Encoding.UTF8.GetString(payload).Trim();
+            if (string.IsNullOrEmpty(cmd)) return;
+
+            string reply;
+            try
+            {
+                reply = OnServerCheatCommand != null
+                    ? OnServerCheatCommand(peerId, cmd)
+                    : "Cheat command handler is not enabled on this server.";
+            }
+            catch (Exception ex)
+            {
+                reply = $"ERROR: {ex.Message}";
+            }
+
+            if (DirectTransportManager.Transport != null && DirectTransportManager.Transport.IsRunning)
+            {
+                DirectTransportManager.Transport.SendCheatReplyToPeer(peerId, System.Text.Encoding.UTF8.GetBytes(reply ?? ""));
+            }
+        }
+
+        public static void OnClientCheatReplyReceived(byte[] payload)
+        {
+            if (payload == null) return;
+            LastServerReply = System.Text.Encoding.UTF8.GetString(payload);
+            DirectTransportManager.LogInfo($"[CheatReply] {LastServerReply}");
         }
 
         public static void OnClientCheatSyncReceived(byte[] payload)
@@ -153,6 +211,7 @@ namespace RaftDirectTransport
         public static void ResetToDefaults()
         {
             State = new CheatWorldState();
+            LastServerReply = "";
             _wavesDirty = true;
             ApplyWavesIfReady();
 

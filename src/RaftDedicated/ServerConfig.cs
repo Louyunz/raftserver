@@ -25,6 +25,7 @@ namespace RaftDedicated
         public bool HideHostPlayer { get; set; } = true;
         public int ControlPort { get; set; } = 27099;
         public string StatusFile { get; set; } = "";
+        public string AdminSteamIds { get; set; } = "";
 
         public static ServerConfig Load(ConfigFile cfg)
         {
@@ -69,6 +70,8 @@ namespace RaftDedicated
                 "Localhost TCP control port for the cross-platform launcher & RCON commands (0 to disable).");
             var statusFileEntry = cfg.Bind("Control", "StatusFile", "",
                 "Path to write server_status.json. Defaults to <BepInEx>/raft_server_status.json.");
+            var adminsEntry = cfg.Bind("Admin", "AdminSteamIds", "",
+                "Comma-separated SteamID64 list of server admins who can use the in-game F9 cheat panel and manage admins.");
 
             c.Enabled = enabledEntry.Value || HasCliFlag("-dedicated") || EnvBool("RAFT_DEDICATED");
             c.WorldName = GetOverride("-world", "RAFT_WORLD", worldNameEntry.Value);
@@ -88,6 +91,7 @@ namespace RaftDedicated
             c.HideHostPlayer = ParseBool(GetOverride("-hide-host", "RAFT_HIDE_HOST", hideHostEntry.Value.ToString()), hideHostEntry.Value);
             c.ControlPort = ParseInt(GetOverride("-control-port", "RAFT_CONTROL_PORT", portEntry.Value.ToString()), 27099, 0, 65535);
             c.StatusFile = GetOverride("-status-file", "RAFT_STATUS_FILE", statusFileEntry.Value);
+            c.AdminSteamIds = GetOverride("-admins", "RAFT_ADMINS", adminsEntry.Value);
 
             if (string.IsNullOrWhiteSpace(c.StatusFile))
             {

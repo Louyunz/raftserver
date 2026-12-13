@@ -26,7 +26,9 @@ namespace RaftDirectTransport
         ClientHandshakeCompleted,
         ClientDisconnected,
         DataReceived,
-        CheatSyncReceived
+        CheatSyncReceived,
+        CheatCommandReceived,
+        CheatReplyReceived
     }
 
     public struct DirectTransportEvent
@@ -51,6 +53,8 @@ namespace RaftDirectTransport
         private const byte FrameGameData = 0x03;
         private const byte FrameKeepAlive = 0x04;
         private const byte FrameCheatSync = 0x05;
+        private const byte FrameCheatCommand = 0x06;
+        private const byte FrameCheatReply = 0x07;
 
         private sealed class PeerConnection
         {
@@ -174,6 +178,21 @@ namespace RaftDirectTransport
             if (!_running || !IsServer || payload == null || payload.Length == 0) return;
             foreach (var kv in _peers)
                 SendFrameSafe(kv.Value, FrameCheatSync, payload);
+        }
+
+        public void SendCheatCommandToServer(byte[] payload)
+        {
+            if (!_running || IsServer || payload == null || payload.Length == 0) return;
+            var conn = _serverConn;
+            if (conn != null && !conn.Closed)
+                SendFrameSafe(conn, FrameCheatCommand, payload);
+        }
+
+        public void SendCheatReplyToPeer(ulong peerId, byte[] payload)
+        {
+            if (!_running || !IsServer || payload == null || payload.Length == 0) return;
+            if (_peers.TryGetValue(peerId, out var peer))
+                SendFrameSafe(peer, FrameCheatReply, payload);
         }
 
         public void DisconnectPeer(ulong peerId)
@@ -326,6 +345,15 @@ namespace RaftDirectTransport
                             Payload = data
                         });
                     }
+                    else if (ft == FrameCheatCommand)
+                    {
+                        _events.Enqueue(new DirectTransportEvent
+                        {
+                            Type = DirectEventType.CheatCommandReceived,
+                            PeerId = clientId,
+                            Payload = data
+                        });
+                    }
                     else if (ft == FrameKeepAlive)
                     {
                         SendFrameSafe(peer, FrameKeepAlive, Array.Empty<byte>());
@@ -446,6 +474,15 @@ namespace RaftDirectTransport
                         _events.Enqueue(new DirectTransportEvent
                         {
                             Type = DirectEventType.CheatSyncReceived,
+                            PeerId = hostId,
+                            Payload = data
+                        });
+                    }
+                    else if (frameType == FrameCheatReply)
+                    {
+                        _events.Enqueue(new DirectTransportEvent
+                        {
+                            Type = DirectEventType.CheatReplyReceived,
                             PeerId = hostId,
                             Payload = data
                         });

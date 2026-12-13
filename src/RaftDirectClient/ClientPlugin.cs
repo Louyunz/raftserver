@@ -23,6 +23,7 @@ namespace RaftDirectClient
         private ConfigEntry<int> _cfgPort;
         private ConfigEntry<string> _cfgPassword;
         private ConfigEntry<KeyCode> _cfgToggleKey;
+        private ConfigEntry<KeyCode> _cfgCheatPanelKey;
         private ConfigEntry<bool> _cfgShowMenuButton;
 
         private Harmony _harmony;
@@ -42,6 +43,7 @@ namespace RaftDirectClient
             _cfgPort = Config.Bind("DirectConnect", "LastPort", 27015, "Last connected server TCP port.");
             _cfgPassword = Config.Bind("DirectConnect", "LastPassword", "", "Optional server password.");
             _cfgToggleKey = Config.Bind("UI", "ToggleKey", KeyCode.F8, "Hotkey to toggle the Direct Connect overlay in Main Menu.");
+            _cfgCheatPanelKey = Config.Bind("UI", "CheatPanelKey", KeyCode.F9, "Hotkey to toggle the in-game Admin Cheat Control Panel.");
             _cfgShowMenuButton = Config.Bind("UI", "ShowMenuButton", true, "Show a small Direct Connect button in the Main Menu.");
 
             DirectTransportManager.LogInfo = msg => Log.LogInfo(msg);
@@ -55,8 +57,10 @@ namespace RaftDirectClient
             DontDestroyOnLoad(go);
             var ui = go.AddComponent<DirectConnectUI>();
             ui.Init(_cfgHost, _cfgPort, _cfgPassword, _cfgToggleKey, _cfgShowMenuButton);
+            var cheatUi = go.AddComponent<CheatPanelUI>();
+            cheatUi.Init(_cfgCheatPanelKey);
 
-            Log.LogInfo($"RaftDirectClient v{PluginVersion} ready! Press {_cfgToggleKey.Value} in Main Menu for Direct TCP Join (or use normal Steam/PlayFab as usual).");
+            Log.LogInfo($"RaftDirectClient v{PluginVersion} ready! Press {_cfgToggleKey.Value} in Main Menu for Direct TCP Join, {_cfgCheatPanelKey.Value} in-game for Admin Cheat Panel.");
         }
 
         private static bool HasCliFlag(string flag)

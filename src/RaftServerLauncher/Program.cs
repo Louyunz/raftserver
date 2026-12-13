@@ -31,6 +31,7 @@ namespace RaftServerLauncher
         public bool PauseWhenEmpty { get; set; } = false;
         public bool HideHostPlayer { get; set; } = true;
         public int ControlPort { get; set; } = 27099;
+        public string AdminSteamIds { get; set; } = "";
         public string WineBinary { get; set; } = "wine";
         public string WinePrefix { get; set; } = "";
         public bool AutoRestart { get; set; } = false;
@@ -309,6 +310,12 @@ namespace RaftServerLauncher
             {
                 raftArgs.Add("-password");
                 raftArgs.Add(cfg.Password);
+            }
+
+            if (!string.IsNullOrWhiteSpace(cfg.AdminSteamIds))
+            {
+                raftArgs.Add("-admins");
+                raftArgs.Add(cfg.AdminSteamIds);
             }
 
             if (!string.IsNullOrWhiteSpace(cfg.SavePath))
@@ -984,6 +991,7 @@ namespace RaftServerLauncher
             if (cli.TryGetValue("pause-empty", out v) && bool.TryParse(v, out b)) cfg.PauseWhenEmpty = b;
             if (cli.TryGetValue("fps", out v) && int.TryParse(v, out var n)) cfg.TargetFps = n;
             if (cli.TryGetValue("port", out v) && int.TryParse(v, out n)) cfg.ControlPort = n;
+            if (cli.TryGetValue("admins", out v)) cfg.AdminSteamIds = v;
             if (cli.TryGetValue("wine", out v)) cfg.WineBinary = v;
         }
 

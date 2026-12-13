@@ -178,6 +178,14 @@ namespace RaftDirectTransport
                     case DirectEventType.CheatSyncReceived:
                         CheatSyncManager.OnClientCheatSyncReceived(ev.Payload);
                         break;
+
+                    case DirectEventType.CheatCommandReceived:
+                        CheatSyncManager.HandleServerCheatCommand(ev.PeerId, ev.Payload);
+                        break;
+
+                    case DirectEventType.CheatReplyReceived:
+                        CheatSyncManager.OnClientCheatReplyReceived(ev.Payload);
+                        break;
                 }
             }
         }
