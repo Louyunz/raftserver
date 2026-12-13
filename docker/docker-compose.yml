@@ -1,0 +1,22 @@
+services:
+  raft-server:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: raft-dedicated
+    restart: unless-stopped
+    environment:
+      - RAFT_WORLD=1111
+      - RAFT_GAMEMODE=Normal
+      - RAFT_CROSSPLAY=true
+      - RAFT_JOIN_AUTH=AllowFriends
+      - RAFT_PASSWORD=
+      - RAFT_FPS=30
+      - RAFT_PAUSE_EMPTY=true
+      - RAFT_SAVE_PATH=/data/saves
+      - RAFT_CONTROL_PORT=27099
+    volumes:
+      - ./raft_game:/data/raft
+      - ./saves:/data/saves
+      - ./wineprefix:/data/wineprefix
+    stop_grace_period: 30s

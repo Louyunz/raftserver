@@ -1,0 +1,17 @@
+# Downloaded build tools & third-party binaries
+tools/
+
+# Decompiled game source (copyrighted)
+decompiled/
+
+# Build outputs & runtime artifacts
+dist/
+lite_server/
+bin/
+obj/
+
+# User saves & runtime logs
+saves/
+test_saves/
+*.log
+server_status.json
