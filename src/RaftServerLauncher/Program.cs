@@ -47,6 +47,7 @@ namespace RaftServerLauncher
         private static async Task<int> Main(string[] args)
         {
             Console.OutputEncoding = Encoding.UTF8;
+            try { Console.InputEncoding = Encoding.UTF8; } catch { }
             var cli = ParseArgs(args);
 
             if (cli.ContainsKey("help") || cli.ContainsKey("h"))
@@ -68,6 +69,14 @@ namespace RaftServerLauncher
                 string reply = await SendControlCommandAsync(cfg.ControlPort, sendCmd);
                 Console.WriteLine(reply);
                 return reply.StartsWith("ERROR:") ? 1 : 0;
+            }
+
+            // Interactive attach mode: --console / --attach
+            if (cli.ContainsKey("console") || cli.ContainsKey("attach"))
+            {
+                if (!string.IsNullOrWhiteSpace(cfg.GameDir) && !Path.IsPathRooted(cfg.GameDir))
+                    cfg.GameDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, cfg.GameDir));
+                return await RunAttachConsoleAsync(cfg);
             }
 
             // List saves mode
@@ -118,21 +127,52 @@ namespace RaftServerLauncher
             // Run server loop
             using var cts = new CancellationTokenSource();
             bool shutdownRequested = false;
+            InteractiveConsole activeUi = null;
+            Process activeProc = null;
+
+            void RequestShutdown(string reason)
+            {
+                if (!shutdownRequested)
+                {
+                    shutdownRequested = true;
+                    string msg = $"[Launcher] {reason} — requesting graceful save & shutdown... (Press Ctrl+C again to force kill)";
+                    if (activeUi != null) activeUi.WriteSystemLine(msg, ConsoleColor.Yellow);
+                    else Console.WriteLine("\n" + msg);
+
+                    _ = Task.Run(async () =>
+                    {
+                        string reply = await SendControlCommandAsync(cfg.ControlPort, "stop");
+                        if (activeUi != null) activeUi.WriteCommandResult("stop", reply);
+                        else Console.WriteLine($"[Result] {reply}");
+                        cts.Cancel();
+                    });
+                }
+                else
+                {
+                    string msg = "[Launcher] Force kill requested — terminating Raft process...";
+                    if (activeUi != null) activeUi.WriteSystemLine(msg, ConsoleColor.Red);
+                    else Console.WriteLine("\n" + msg);
+                    try { activeProc?.Kill(entireProcessTree: true); } catch { }
+                    cts.Cancel();
+                }
+            }
 
             Console.CancelKeyPress += (s, e) =>
             {
                 e.Cancel = true;
-                if (!shutdownRequested)
-                {
-                    shutdownRequested = true;
-                    Console.WriteLine("\n[Launcher] Ctrl+C received — requesting graceful save & shutdown...");
-                    _ = Task.Run(async () =>
-                    {
-                        await SendControlCommandAsync(cfg.ControlPort, "stop");
-                        cts.Cancel();
-                    });
-                }
+                RequestShutdown("Ctrl+C received");
             };
+
+            PosixSignalRegistration sigTermReg = null;
+            try
+            {
+                sigTermReg = PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx =>
+                {
+                    ctx.Cancel = true;
+                    RequestShutdown("SIGTERM received");
+                });
+            }
+            catch { }
 
             AppDomain.CurrentDomain.ProcessExit += (s, e) =>
             {
@@ -143,21 +183,97 @@ namespace RaftServerLauncher
                 }
             };
 
-            do
+            try
             {
-                int exitCode = await RunSingleSessionAsync(cfg, cts.Token);
-                Console.WriteLine($"[Launcher] Raft process exited with code {exitCode}.");
-                if (shutdownRequested || cts.IsCancellationRequested || !cfg.AutoRestart)
-                    return exitCode;
+                do
+                {
+                    int exitCode = await RunSingleSessionAsync(
+                        cfg,
+                        cts.Token,
+                        ui => activeUi = ui,
+                        proc => activeProc = proc);
+                    activeUi = null;
+                    activeProc = null;
+                    Console.WriteLine($"[Launcher] Raft process exited with code {exitCode}.");
+                    if (shutdownRequested || cts.IsCancellationRequested || !cfg.AutoRestart)
+                        return exitCode;
 
-                Console.WriteLine("[Launcher] AutoRestart enabled — restarting in 5 seconds...");
-                try { await Task.Delay(5000, cts.Token); } catch { break; }
-            } while (!cts.IsCancellationRequested);
+                    Console.WriteLine("[Launcher] AutoRestart enabled — restarting in 5 seconds...");
+                    try { await Task.Delay(5000, cts.Token); } catch { break; }
+                } while (!cts.IsCancellationRequested);
+            }
+            finally
+            {
+                sigTermReg?.Dispose();
+            }
 
             return 0;
         }
 
-        private static async Task<int> RunSingleSessionAsync(LauncherConfig cfg, CancellationToken ct)
+        private static async Task<int> RunAttachConsoleAsync(LauncherConfig cfg)
+        {
+            string bepLog = !string.IsNullOrWhiteSpace(cfg.GameDir)
+                ? Path.Combine(cfg.GameDir, "BepInEx", "LogOutput.log")
+                : "";
+
+            var ui = new InteractiveConsole("raft> ");
+            using var cts = new CancellationTokenSource();
+
+            Console.CancelKeyPress += (s, e) =>
+            {
+                e.Cancel = true;
+                cts.Cancel();
+            };
+
+            ui.WriteSystemLine("============================================================");
+            ui.WriteSystemLine($"  Raft Dedicated Server Interactive Console (Attach Mode)");
+            ui.WriteSystemLine($"  Control Port: 127.0.0.1:{cfg.ControlPort}");
+            if (!string.IsNullOrEmpty(bepLog))
+                ui.WriteSystemLine($"  Log File:     {bepLog}");
+            ui.WriteSystemLine("  Type 'help' for commands, 'detach'/'exit' or Ctrl+C to leave console.");
+            ui.WriteSystemLine("============================================================");
+
+            // Show recent tail of log if present, then follow live
+            long startOffset = 0;
+            if (!string.IsNullOrEmpty(bepLog) && File.Exists(bepLog))
+            {
+                try
+                {
+                    var fi = new FileInfo(bepLog);
+                    startOffset = Math.Max(0, fi.Length - 8192);
+                }
+                catch { }
+            }
+
+            // Probe server status immediately
+            string initStatus = await SendControlCommandAsync(cfg.ControlPort, "status", cts.Token);
+            ui.WriteCommandResult("status", initStatus);
+
+            Task tailTask = !string.IsNullOrEmpty(bepLog)
+                ? TailLogAsync(bepLog, startOffset, ui, cts.Token, skipFirstPartialLine: startOffset > 0)
+                : Task.CompletedTask;
+
+            await ui.RunInputLoopAsync(async cmd =>
+            {
+                if (cmd.Equals("detach", StringComparison.OrdinalIgnoreCase)
+                    || cmd.Equals("exit", StringComparison.OrdinalIgnoreCase))
+                {
+                    ui.WriteSystemLine("[Console] Detached from server console (server keeps running).");
+                    return false;
+                }
+                return await ExecuteInteractiveCommandAsync(cfg.ControlPort, cmd, ui, cts.Token);
+            }, cts.Token);
+
+            cts.Cancel();
+            try { await Task.WhenAny(tailTask, Task.Delay(300)); } catch { }
+            return 0;
+        }
+
+        private static async Task<int> RunSingleSessionAsync(
+            LauncherConfig cfg,
+            CancellationToken ct,
+            Action<InteractiveConsole> setActiveUi = null,
+            Action<Process> setActiveProc = null)
         {
             string logDir = Path.Combine(cfg.GameDir, "BepInEx");
             string bepLog = Path.Combine(logDir, "LogOutput.log");
@@ -229,13 +345,16 @@ namespace RaftServerLauncher
 
             psi.Environment["RAFT_DEDICATED"] = "1";
 
-            Console.WriteLine("============================================================");
-            Console.WriteLine($"  Raft Headless Dedicated Server ({(isWindows ? "Windows" : "Unix/Wine")})");
-            Console.WriteLine($"  World: {cfg.WorldName} | Mode: {cfg.GameMode} | Transport: {cfg.Transport.ToUpperInvariant()}" +
-                              (cfg.Transport.Equals("direct", StringComparison.OrdinalIgnoreCase) ? $" (TCP :{cfg.DirectPort})" : $" (Crossplay: {cfg.Crossplay})"));
-            Console.WriteLine($"  Control Port: 127.0.0.1:{cfg.ControlPort}");
-            Console.WriteLine($"  Type 'help' for server commands, 'stop' or Ctrl+C to save & exit.");
-            Console.WriteLine("============================================================");
+            var ui = new InteractiveConsole("raft> ");
+            setActiveUi?.Invoke(ui);
+
+            ui.WriteSystemLine("============================================================");
+            ui.WriteSystemLine($"  Raft Headless Dedicated Server ({(isWindows ? "Windows" : "Unix/Wine")})");
+            ui.WriteSystemLine($"  World: {cfg.WorldName} | Mode: {cfg.GameMode} | Transport: {cfg.Transport.ToUpperInvariant()}" +
+                               (cfg.Transport.Equals("direct", StringComparison.OrdinalIgnoreCase) ? $" (TCP :{cfg.DirectPort})" : $" (Crossplay: {cfg.Crossplay})"));
+            ui.WriteSystemLine($"  Control Port: 127.0.0.1:{cfg.ControlPort}");
+            ui.WriteSystemLine("  Interactive console active: type 'help' for commands, 'clear' to clear, 'stop' or Ctrl+C to save & exit.");
+            ui.WriteSystemLine("============================================================");
 
             // Remember previous log size so we only tail new output
             long initialLogOffset = 0;
@@ -250,82 +369,160 @@ namespace RaftServerLauncher
                 Console.Error.WriteLine("[ERROR] Failed to start Raft process.");
                 return 1;
             }
+            setActiveProc?.Invoke(proc);
 
-            Console.WriteLine($"[Launcher] Started PID {proc.Id}");
+            ui.WriteSystemLine($"[Launcher] Started PID {proc.Id} — streaming live logs and listening for commands...");
 
-            using var sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var tailTask = TailLogAsync(bepLog, initialLogOffset, sessionCts.Token);
-            var consoleTask = ConsoleInputLoopAsync(cfg.ControlPort, proc, sessionCts.Token);
+            using var sessionCts = new CancellationTokenSource();
+            var tailTask = TailLogAsync(bepLog, initialLogOffset, ui, sessionCts.Token);
+            var consoleTask = ui.RunInputLoopAsync(
+                cmd => ExecuteInteractiveCommandAsync(cfg.ControlPort, cmd, ui, sessionCts.Token),
+                sessionCts.Token);
 
             await proc.WaitForExitAsync();
+            // Give BepInEx a brief moment to flush final shutdown log lines
+            await Task.Delay(250);
             sessionCts.Cancel();
 
-            try { await Task.WhenAny(tailTask, Task.Delay(500)); } catch { }
+            try { await Task.WhenAny(Task.WhenAll(tailTask, consoleTask), Task.Delay(600)); } catch { }
+            ui.HidePrompt();
             return proc.ExitCode;
         }
 
-        private static async Task TailLogAsync(string logPath, long startOffset, CancellationToken ct)
+        private static async Task<bool> ExecuteInteractiveCommandAsync(
+            int controlPort,
+            string cmd,
+            InteractiveConsole ui,
+            CancellationToken ct)
+        {
+            if (cmd.Equals("clear", StringComparison.OrdinalIgnoreCase)
+                || cmd.Equals("cls", StringComparison.OrdinalIgnoreCase))
+            {
+                ui.ClearScreen();
+                return true;
+            }
+
+            string reply = await SendControlCommandAsync(controlPort, cmd, ct);
+
+            if (cmd.Equals("help", StringComparison.OrdinalIgnoreCase))
+            {
+                const string localHint = "Local console: clear/cls, Tab autocomplete, Up/Down history, Ctrl+C graceful stop";
+                if (reply.StartsWith("ERROR:", StringComparison.OrdinalIgnoreCase))
+                {
+                    reply = "Server commands (available once booted): status, code, list, save, say <msg>, kick <name|id>, pause, resume, fps <5-120>, stop\n"
+                          + localHint;
+                }
+                else
+                {
+                    reply = reply + "\n" + localHint;
+                }
+            }
+
+            ui.WriteCommandResult(cmd, reply);
+            return true;
+        }
+
+        private static async Task TailLogAsync(
+            string logPath,
+            long startOffset,
+            InteractiveConsole ui,
+            CancellationToken ct,
+            bool skipFirstPartialLine = false)
         {
             long pos = startOffset;
-            while (!ct.IsCancellationRequested)
+            var pending = new StringBuilder();
+            bool skippingFirst = skipFirstPartialLine;
+            DateTime lastReadUtc = DateTime.UtcNow;
+
+            void EmitChunk(string text)
+            {
+                if (string.IsNullOrEmpty(text)) return;
+                pending.Append(text);
+                lastReadUtc = DateTime.UtcNow;
+
+                while (true)
+                {
+                    int nl = -1;
+                    for (int i = 0; i < pending.Length; i++)
+                    {
+                        if (pending[i] == '\n') { nl = i; break; }
+                    }
+                    if (nl < 0) break;
+
+                    string line = pending.ToString(0, nl).TrimEnd('\r');
+                    pending.Remove(0, nl + 1);
+
+                    if (skippingFirst)
+                    {
+                        skippingFirst = false;
+                        continue;
+                    }
+
+                    ui.WriteLogLine(line);
+                }
+            }
+
+            void ReadAvailable()
             {
                 try
                 {
-                    if (File.Exists(logPath))
+                    if (!File.Exists(logPath)) return;
+                    using var fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    if (fs.Length < pos)
                     {
-                        using var fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                        if (fs.Length < pos) pos = 0; // log truncated/recreated
-                        if (fs.Length > pos)
-                        {
-                            fs.Seek(pos, SeekOrigin.Begin);
-                            using var sr = new StreamReader(fs, Encoding.UTF8);
-                            string text = await sr.ReadToEndAsync();
-                            pos = fs.Position;
-                            if (!string.IsNullOrEmpty(text))
-                                Console.Write(text);
-                        }
+                        pos = 0; // log truncated/recreated
+                        pending.Clear();
+                        skippingFirst = false;
+                    }
+                    if (fs.Length > pos)
+                    {
+                        fs.Seek(pos, SeekOrigin.Begin);
+                        using var sr = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: true);
+                        string text = sr.ReadToEnd();
+                        pos = fs.Position;
+                        EmitChunk(text);
                     }
                 }
                 catch { }
+            }
 
-                try { await Task.Delay(250, ct); } catch { break; }
+            while (!ct.IsCancellationRequested)
+            {
+                ReadAvailable();
+
+                // Flush a trailing partial line if no newline arrives shortly
+                if (pending.Length > 0 && (DateTime.UtcNow - lastReadUtc).TotalMilliseconds >= 300)
+                {
+                    string rem = pending.ToString().TrimEnd('\r');
+                    pending.Clear();
+                    if (!skippingFirst && rem.Length > 0)
+                        ui.WriteLogLine(rem);
+                    skippingFirst = false;
+                }
+
+                try { await Task.Delay(80, ct); } catch { break; }
+            }
+
+            // Final drain on cancellation/exit so shutdown logs are never truncated
+            ReadAvailable();
+            if (pending.Length > 0)
+            {
+                string rem = pending.ToString().TrimEnd('\r');
+                pending.Clear();
+                if (!skippingFirst && rem.Length > 0)
+                    ui.WriteLogLine(rem);
             }
         }
 
-        private static async Task ConsoleInputLoopAsync(int controlPort, Process proc, CancellationToken ct)
-        {
-            if (Console.IsInputRedirected) return;
-
-            await Task.Run(async () =>
-            {
-                while (!ct.IsCancellationRequested && !proc.HasExited)
-                {
-                    string line = Console.ReadLine();
-                    if (line == null) break;
-                    line = line.Trim();
-                    if (string.IsNullOrEmpty(line)) continue;
-
-                    string reply = await SendControlCommandAsync(controlPort, line);
-                    Console.WriteLine(reply);
-
-                    if (line.Equals("stop", StringComparison.OrdinalIgnoreCase)
-                        || line.Equals("quit", StringComparison.OrdinalIgnoreCase)
-                        || line.Equals("shutdown", StringComparison.OrdinalIgnoreCase))
-                    {
-                        break;
-                    }
-                }
-            });
-        }
-
-        private static async Task<string> SendControlCommandAsync(int port, string command)
+        private static async Task<string> SendControlCommandAsync(int port, string command, CancellationToken ct = default)
         {
             if (port <= 0) return "ERROR: ControlPort is disabled.";
             try
             {
                 using var client = new TcpClient();
-                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                await client.ConnectAsync("127.0.0.1", port, cts.Token);
+                using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                connectCts.CancelAfter(TimeSpan.FromSeconds(5));
+                await client.ConnectAsync("127.0.0.1", port, connectCts.Token);
 
                 using var stream = client.GetStream();
                 using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
@@ -333,14 +530,21 @@ namespace RaftServerLauncher
 
                 await writer.WriteLineAsync(command);
 
+                using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                readCts.CancelAfter(TimeSpan.FromSeconds(20));
+
                 var sb = new StringBuilder();
                 while (true)
                 {
-                    string line = await reader.ReadLineAsync();
+                    string line = await reader.ReadLineAsync(readCts.Token);
                     if (line == null || line == "---END---") break;
                     sb.AppendLine(line);
                 }
                 return sb.ToString().TrimEnd();
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return "ERROR: Command cancelled (server exiting).";
             }
             catch (Exception ex)
             {
@@ -753,6 +957,7 @@ Options:
   --list-saves           List all available original Raft world saves
   --import-save <path>   Import an original Raft world folder or .rgd file into SavePath
   --build-lite <dir>     Build a standalone stripped server (~800 MB, removes .resS & audio)
+  --console / --attach   Attach interactive console (live logs + commands) to a running server
   --send <cmd>           Send a command to a running server (e.g. --send ""status"", --send ""save"", --send ""stop"")
 ");
         }

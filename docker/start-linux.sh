@@ -10,23 +10,13 @@ export WINEDLLOVERRIDES="winhttp=n,b"
 export WINEDEBUG="${WINEDEBUG:--all}"
 export RAFT_DEDICATED=1
 
-graceful_stop() {
-  echo "[Linux] Signal received — sending graceful stop..."
-  dotnet /app/RaftServerLauncher.dll --port "$CONTROL_PORT" --send "stop" || true
-  wait "$SERVER_PID" 2>/dev/null || true
-  exit 0
-}
-
-trap graceful_stop SIGINT SIGTERM
-
+# Run in foreground via exec so stdin remains attached for interactive commands
+# and SIGINT/SIGTERM are handled directly by RaftServerLauncher (graceful save & stop).
 # Note: Steam client (Windows version under the same WINEPREFIX) must be logged in
 # with an account owning Raft so SteamUser.GetAuthSessionTicket() -> PlayFab login succeeds.
-dotnet /app/RaftServerLauncher.dll \
+exec dotnet /app/RaftServerLauncher.dll \
   --game-dir "$GAME_DIR" \
   --save-path "$SAVE_DIR" \
   --world "$WORLD_NAME" \
   --port "$CONTROL_PORT" \
-  "$@" &
-
-SERVER_PID=$!
-wait "$SERVER_PID"
+  "$@"

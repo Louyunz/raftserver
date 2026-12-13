@@ -5,6 +5,8 @@ services:
       dockerfile: docker/Dockerfile
     container_name: raft-dedicated
     restart: unless-stopped
+    stdin_open: true
+    tty: true
     environment:
       - RAFT_WORLD=1111
       - RAFT_GAMEMODE=Normal
