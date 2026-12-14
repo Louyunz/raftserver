@@ -254,6 +254,42 @@ namespace RaftServerLauncher
                 ? TailLogAsync(bepLog, startOffset, ui, cts.Token, skipFirstPartialLine: startOffset > 0)
                 : Task.CompletedTask;
 
+            // Monitor server liveness so attach console exits automatically when the server stops
+            string statusFile = Path.Combine(cfg.GameDir, "server_status.json");
+            bool sawRunning = !initStatus.StartsWith("ERROR:", StringComparison.OrdinalIgnoreCase);
+            var monitorTask = Task.Run(async () =>
+            {
+                int consecutiveFailures = 0;
+                while (!cts.IsCancellationRequested)
+                {
+                    try { await Task.Delay(1500, cts.Token); } catch { break; }
+                    if (sawRunning && IsGracefulStopStatus(statusFile))
+                    {
+                        await Task.Delay(400);
+                        ui.WriteSystemLine("[Console] Server stopped. Exiting console.", ConsoleColor.Yellow);
+                        cts.Cancel();
+                        break;
+                    }
+                    bool alive = await IsControlPortOpenAsync(cfg.ControlPort);
+                    if (alive)
+                    {
+                        sawRunning = true;
+                        consecutiveFailures = 0;
+                    }
+                    else if (sawRunning)
+                    {
+                        consecutiveFailures++;
+                        if (consecutiveFailures >= 2)
+                        {
+                            await Task.Delay(300);
+                            ui.WriteSystemLine("[Console] Server stopped (control port closed). Exiting console.", ConsoleColor.Yellow);
+                            cts.Cancel();
+                            break;
+                        }
+                    }
+                }
+            });
+
             await ui.RunInputLoopAsync(async cmd =>
             {
                 if (cmd.Equals("detach", StringComparison.OrdinalIgnoreCase)
@@ -262,12 +298,45 @@ namespace RaftServerLauncher
                     ui.WriteSystemLine("[Console] Detached from server console (server keeps running).");
                     return false;
                 }
-                return await ExecuteInteractiveCommandAsync(cfg.ControlPort, cmd, ui, cts.Token);
+                bool keepRunning = await ExecuteInteractiveCommandAsync(cfg.ControlPort, cmd, ui, cts.Token, () =>
+                {
+                    sawRunning = true;
+                });
+                if (!keepRunning)
+                {
+                    // Wait briefly for server to finish saving & flushing shutdown logs before exiting console
+                    ui.WriteSystemLine("[Console] Waiting for server to finish saving and exit...", ConsoleColor.Yellow);
+                    for (int i = 0; i < 30; i++)
+                    {
+                        await Task.Delay(500);
+                        if (!await IsControlPortOpenAsync(cfg.ControlPort)) break;
+                    }
+                    ui.WriteSystemLine("[Console] Server stopped. Exiting console.", ConsoleColor.Green);
+                    return false;
+                }
+                return true;
             }, cts.Token);
 
             cts.Cancel();
-            try { await Task.WhenAny(tailTask, Task.Delay(300)); } catch { }
+            try { await Task.WhenAny(Task.WhenAll(tailTask, monitorTask), Task.Delay(400)); } catch { }
+            ui.HidePrompt();
             return 0;
+        }
+
+        private static async Task<bool> IsControlPortOpenAsync(int port)
+        {
+            if (port <= 0) return false;
+            try
+            {
+                using var client = new TcpClient();
+                using var cts = new CancellationTokenSource(500);
+                await client.ConnectAsync("127.0.0.1", port, cts.Token);
+                return true;
+            }
+            catch
+            {
+                return false;
+            }
         }
 
         private static async Task<int> RunSingleSessionAsync(
