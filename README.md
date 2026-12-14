@@ -25,6 +25,9 @@
 ```text
 raftserver/
 ├── build.ps1                         # 一键编译脚本（输出至 dist/）
+├── scripts/
+│   ├── deploy-linux.sh               # Linux 服务器端一键部署脚本（WineHQ / .NET 8 / systemd / raft-console）
+│   └── deploy-remote.ps1             # Windows 本机一键编译、推送精简服务端并远程部署到 Linux VPS
 ├── src/
 │   ├── RaftDedicated/                # 服务端 BepInEx 5 + HarmonyX 插件
 │   ├── RaftDirectClient/             # 客户端直连插件（含 F8 UI、一键安装脚本、玩家教程）
@@ -74,6 +77,33 @@ dotnet RaftServerLauncher.dll --no-install --transport playfab
 ## 二、Linux 云服务器部署教程（Debian 12 / Ubuntu + WineHQ）
 
 > **重要前提**：原版 `Raft.exe` 仅提供 Windows 64 位构建且内置 Valve SteamStub 校验，必须在 **WineHQ Staging 10.x / 11.x**（64 位）下运行，并在同一 Wine 前缀中保持一个拥有 Raft 的正版 Steam 账号登录。
+
+### 方式一：一键脚本部署（推荐）
+
+#### A. 从 Windows 本机一键编译并远程部署到 Linux VPS（`scripts/deploy-remote.ps1`）
+```powershell
+# 首次完整部署（自动编译 -> 生成 870 MB 精简服 -> 流式上传 -> 远程安装 WineHQ/.NET8/systemd/raft-console）
+.\scripts\deploy-remote.ps1 `
+  -ServerHost "<服务器IP>" `
+  -SshUser "root" `
+  -SshKey "C:\path\to\id_ed25519" `
+  -World "1111" `
+  -DirectPort 27015 `
+  -UploadSteamRuntime
+
+# 后续修改代码后的秒级热更新（仅编译并上传 RaftDedicated.dll 与 RaftServerLauncher.dll 后重启）
+.\scripts\deploy-remote.ps1 -ServerHost "<服务器IP>" -SshKey "C:\path\to\id_ed25519" -UpdatePluginOnly
+```
+
+#### B. 直接在 Linux 服务器上执行一键环境部署（`scripts/deploy-linux.sh`）
+```bash
+WORLD_NAME=1111 DIRECT_PORT=27015 TRANSPORT=direct bash scripts/deploy-linux.sh
+```
+脚本会自动完成：安装 WineHQ Staging、.NET 8 Runtime、初始化 64 位 Wine 前缀、放行 `27015/tcp` 防火墙、生成 `start_steam.sh` / `run.sh` / `rcon.sh` / `raft-server.service`（带 `ExecStop=-` 防误重启）以及 `/usr/local/bin/raft-console`。
+
+---
+
+### 方式二：手动分步部署（参考）
 
 ### 1. 安装 WineHQ Staging、Xvfb 与 .NET 8 Runtime
 > **切勿使用 Debian 12 仓库自带的旧版 `wine 8.0`**（新版 Steam CEF 与部分系统调用在 Wine 8.0 下无法登录），请安装官方 `winehq-staging`：
