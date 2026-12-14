@@ -2,6 +2,7 @@
 
 基于原版 Raft（Unity 2021.3.45f2）开发的无头跨平台专用服务端与直连客户端方案，**100% 兼容原版 `.rgd` 存档**，支持 **Direct TCP 直连** 与 **原版 PlayFab / Steam 联机** 自由切换，并支持生成约 **870 MB** 的独立精简服务端。
 
+请注意，使用SteamEmu、SmartSteamEmu、GoldbergEmulator等模拟器在 Steam 上运行 Raft 的行为违反 Steam 用户协议，本项目也没有测试其可行性，请使用正版 Steam 账号运行raft服务端。
 ---
 
 ## 核心特性
