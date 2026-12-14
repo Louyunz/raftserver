@@ -29,7 +29,7 @@ namespace RaftServerLauncher
         private static readonly string[] KnownCommands =
         {
             "help", "status", "code", "list", "save", "say ", "kick ",
-            "pause", "resume", "fps ", "stop", "clear",
+            "ban ", "unban ", "banlist", "pause", "resume", "fps ", "stop", "clear",
             "wave ", "time ", "weather ", "god ", "heal", "timescale ", "cheat", "admin "
         };
 
@@ -82,8 +82,24 @@ namespace RaftServerLauncher
         public void WriteLogLine(string line)
         {
             if (line == null) return;
-            ConsoleColor? color = ClassifyLogColor(line);
-            WriteLineWithColor(line, color);
+            string safe = SanitizeTerminalText(line);
+            ConsoleColor? color = ClassifyLogColor(safe);
+            WriteLineWithColor(safe, color);
+        }
+
+        private static string SanitizeTerminalText(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            var sb = new StringBuilder(text.Length);
+            for (int i = 0; i < text.Length; i++)
+            {
+                char c = text[i];
+                if (c == '\x1b') continue; // strip ESC to prevent ANSI terminal escape injection
+                if (c < 0x20 && c != '\t') continue;
+                if (c == 0x7F) continue;
+                sb.Append(c);
+            }
+            return sb.ToString();
         }
 
         public void WriteCommandEcho(string command)

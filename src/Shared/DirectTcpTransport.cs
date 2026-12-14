@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 
@@ -16,6 +17,9 @@ namespace RaftDirectTransport
         ServerFull = 2,
         DuplicatePlayerId = 3,
         VersionMismatch = 4,
+        AuthFailed = 5,
+        Banned = 6,
+        RateLimited = 7,
         ConnectionFailed = 255
     }
 
@@ -42,11 +46,30 @@ namespace RaftDirectTransport
         public string Message;
     }
 
+    public struct AuthVerificationResult
+    {
+        public bool Ok;
+        public string ErrorMessage;
+
+        public static AuthVerificationResult Success() => new AuthVerificationResult { Ok = true, ErrorMessage = "" };
+        public static AuthVerificationResult Fail(string msg) => new AuthVerificationResult { Ok = false, ErrorMessage = msg ?? "Authentication failed." };
+    }
+
     public class DirectTcpTransport : IDisposable
     {
         private const uint ProtocolMagic = 0x31544652u; // "RFT1"
-        private const ushort ProtocolVersion = 1;
-        private const int MaxPayloadBytes = 16 * 1024 * 1024;
+        private const ushort ProtocolVersion = 2;       // v2: Challenge-Response HMAC + Steam Auth Ticket
+        private const int MaxPayloadBytes = 10 * 1024 * 1024;
+        private const int MaxHandshakeBytes = 8 * 1024;
+        private const int MaxAuthTicketBytes = 4096;
+        private const int MaxPlayerNameLength = 64;
+        private const int NonceBytes = 32;
+        private const int MaxQueuedEvents = 4096;
+        private const int MaxConnectionsPerIp = 5;
+        private const int HandshakeTimeoutMs = 10000;
+        private const int IdleReadTimeoutMs = 60000;
+        private const int MaxAuthFailuresPerWindow = 5;
+        private static readonly TimeSpan AuthFailureWindow = TimeSpan.FromMinutes(1);
 
         private const byte FrameClientHello = 0x01;
         private const byte FrameServerHello = 0x02;
@@ -55,30 +78,47 @@ namespace RaftDirectTransport
         private const byte FrameCheatSync = 0x05;
         private const byte FrameCheatCommand = 0x06;
         private const byte FrameCheatReply = 0x07;
+        private const byte FrameServerChallenge = 0x08;
 
         private sealed class PeerConnection
         {
             public ulong PeerId;
             public string PlayerName;
+            public IPAddress RemoteIp;
             public TcpClient Client;
             public NetworkStream Stream;
             public readonly object SendLock = new object();
             public volatile bool Closed;
         }
 
+        private sealed class AuthFailureTracker
+        {
+            public int Count;
+            public DateTime WindowStartUtc;
+        }
+
         private readonly Action<string> _logInfo;
         private readonly Action<string> _logError;
         private readonly ConcurrentQueue<DirectTransportEvent> _events = new ConcurrentQueue<DirectTransportEvent>();
+        private int _queuedEventCount;
 
         // Server state
         private TcpListener _listener;
         private Thread _acceptThread;
         private readonly ConcurrentDictionary<ulong, PeerConnection> _peers = new ConcurrentDictionary<ulong, PeerConnection>();
+        private readonly ConcurrentDictionary<IPAddress, int> _connectionsByIp = new ConcurrentDictionary<IPAddress, int>();
+        private readonly ConcurrentDictionary<IPAddress, AuthFailureTracker> _authFailuresByIp = new ConcurrentDictionary<IPAddress, AuthFailureTracker>();
+        private readonly ConcurrentDictionary<ulong, byte> _bannedSteamIds = new ConcurrentDictionary<ulong, byte>();
+        private readonly ConcurrentDictionary<IPAddress, byte> _bannedIps = new ConcurrentDictionary<IPAddress, byte>();
+        private int _activeConnections;
+        private int _maxConcurrentConnections = 32;
+
         private ulong _serverHostId;
         private string _serverPassword = "";
         private int _maxPlayers = 10;
         private Func<GameMode> _getGameMode;
         private Func<bool> _getFriendlyFire;
+        private Func<ulong, byte[], AuthVerificationResult> _verifyClientAuth;
 
         // Client state
         private PeerConnection _serverConn;
@@ -95,11 +135,61 @@ namespace RaftDirectTransport
             _logError = logError ?? (_ => { });
         }
 
-        public bool TryDequeueEvent(out DirectTransportEvent ev) => _events.TryDequeue(out ev);
+        public bool TryDequeueEvent(out DirectTransportEvent ev)
+        {
+            if (_events.TryDequeue(out ev))
+            {
+                Interlocked.Decrement(ref _queuedEventCount);
+                return true;
+            }
+            return false;
+        }
+
+        private bool TryEnqueueEvent(DirectTransportEvent ev, bool isCritical = false)
+        {
+            int count = Interlocked.Increment(ref _queuedEventCount);
+            if (!isCritical && count > MaxQueuedEvents)
+            {
+                Interlocked.Decrement(ref _queuedEventCount);
+                return false;
+            }
+            _events.Enqueue(ev);
+            return true;
+        }
 
         public ICollection<ulong> GetConnectedPeerIds() => _peers.Keys;
 
-        public void StartServer(int port, ulong serverHostId, string password, int maxPlayers, Func<GameMode> getGameMode, Func<bool> getFriendlyFire)
+        public IPAddress GetPeerIp(ulong peerId)
+        {
+            return _peers.TryGetValue(peerId, out var peer) ? peer.RemoteIp : null;
+        }
+
+        public void BanSteamId(ulong steamId)
+        {
+            if (steamId != 0) _bannedSteamIds[steamId] = 1;
+        }
+
+        public bool UnbanSteamId(ulong steamId) => _bannedSteamIds.TryRemove(steamId, out _);
+
+        public void BanIp(IPAddress ip)
+        {
+            if (ip != null) _bannedIps[NormalizeIp(ip)] = 1;
+        }
+
+        public bool UnbanIp(IPAddress ip) => ip != null && _bannedIps.TryRemove(NormalizeIp(ip), out _);
+
+        public ICollection<ulong> GetBannedSteamIds() => _bannedSteamIds.Keys;
+
+        public ICollection<IPAddress> GetBannedIps() => _bannedIps.Keys;
+
+        public void StartServer(
+            int port,
+            ulong serverHostId,
+            string password,
+            int maxPlayers,
+            Func<GameMode> getGameMode,
+            Func<bool> getFriendlyFire,
+            Func<ulong, byte[], AuthVerificationResult> verifyClientAuth = null)
         {
             Stop();
             IsServer = true;
@@ -107,8 +197,10 @@ namespace RaftDirectTransport
             _serverHostId = serverHostId;
             _serverPassword = password ?? "";
             _maxPlayers = Math.Max(1, maxPlayers);
+            _maxConcurrentConnections = Math.Max(32, _maxPlayers * 3);
             _getGameMode = getGameMode ?? (() => GameMode.Normal);
             _getFriendlyFire = getFriendlyFire ?? (() => false);
+            _verifyClientAuth = verifyClientAuth;
 
             _listener = new TcpListener(IPAddress.Any, port);
             _listener.Server.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
@@ -121,16 +213,17 @@ namespace RaftDirectTransport
                 Name = "RaftDirect_Accept"
             };
             _acceptThread.Start();
-            _logInfo($"[DirectTCP] Server listening on 0.0.0.0:{port} (HostID={serverHostId:X}, MaxPlayers={_maxPlayers}, Password={!string.IsNullOrEmpty(_serverPassword)})");
+            _logInfo($"[DirectTCP] Server listening on 0.0.0.0:{port} (Protocol=v{ProtocolVersion}, HostID={serverHostId:X}, MaxPlayers={_maxPlayers}, Password={!string.IsNullOrEmpty(_serverPassword)})");
         }
 
-        public void ConnectClient(string host, int port, ulong clientSteamId, string password, string playerName)
+        public void ConnectClient(string host, int port, ulong clientSteamId, string password, string playerName, byte[] steamAuthTicket = null)
         {
             Stop();
             IsServer = false;
             _running = true;
 
-            _clientThread = new Thread(() => ClientConnectionLoop(host, port, clientSteamId, password ?? "", playerName ?? "Player"))
+            string safeName = SanitizePlayerName(playerName);
+            _clientThread = new Thread(() => ClientConnectionLoop(host, port, clientSteamId, password ?? "", safeName, steamAuthTicket ?? Array.Empty<byte>()))
             {
                 IsBackground = true,
                 Name = "RaftDirect_Client"
@@ -140,7 +233,7 @@ namespace RaftDirectTransport
 
         public void SendToPeer(ulong peerId, byte[] lz4Payload)
         {
-            if (!_running || lz4Payload == null || lz4Payload.Length == 0) return;
+            if (!_running || lz4Payload == null || lz4Payload.Length == 0 || lz4Payload.Length > MaxPayloadBytes) return;
 
             if (IsServer)
             {
@@ -157,7 +250,7 @@ namespace RaftDirectTransport
 
         public void BroadcastFromServer(byte[] lz4Payload, ulong? excludePeerId = null)
         {
-            if (!_running || !IsServer || lz4Payload == null || lz4Payload.Length == 0) return;
+            if (!_running || !IsServer || lz4Payload == null || lz4Payload.Length == 0 || lz4Payload.Length > MaxPayloadBytes) return;
 
             foreach (var kv in _peers)
             {
@@ -168,21 +261,21 @@ namespace RaftDirectTransport
 
         public void SendCheatSyncToPeer(ulong peerId, byte[] payload)
         {
-            if (!_running || !IsServer || payload == null || payload.Length == 0) return;
+            if (!_running || !IsServer || payload == null || payload.Length == 0 || payload.Length > MaxPayloadBytes) return;
             if (_peers.TryGetValue(peerId, out var peer))
                 SendFrameSafe(peer, FrameCheatSync, payload);
         }
 
         public void BroadcastCheatSync(byte[] payload)
         {
-            if (!_running || !IsServer || payload == null || payload.Length == 0) return;
+            if (!_running || !IsServer || payload == null || payload.Length == 0 || payload.Length > MaxPayloadBytes) return;
             foreach (var kv in _peers)
                 SendFrameSafe(kv.Value, FrameCheatSync, payload);
         }
 
         public void SendCheatCommandToServer(byte[] payload)
         {
-            if (!_running || IsServer || payload == null || payload.Length == 0) return;
+            if (!_running || IsServer || payload == null || payload.Length == 0 || payload.Length > MaxHandshakeBytes) return;
             var conn = _serverConn;
             if (conn != null && !conn.Closed)
                 SendFrameSafe(conn, FrameCheatCommand, payload);
@@ -190,9 +283,25 @@ namespace RaftDirectTransport
 
         public void SendCheatReplyToPeer(ulong peerId, byte[] payload)
         {
-            if (!_running || !IsServer || payload == null || payload.Length == 0) return;
+            if (!_running || !IsServer || payload == null || payload.Length == 0 || payload.Length > MaxPayloadBytes) return;
             if (_peers.TryGetValue(peerId, out var peer))
                 SendFrameSafe(peer, FrameCheatReply, payload);
+        }
+
+        public void SendKeepAlive()
+        {
+            if (!_running) return;
+            if (!IsServer)
+            {
+                var conn = _serverConn;
+                if (conn != null && !conn.Closed)
+                    SendFrameSafe(conn, FrameKeepAlive, Array.Empty<byte>());
+            }
+            else
+            {
+                foreach (var kv in _peers)
+                    SendFrameSafe(kv.Value, FrameKeepAlive, Array.Empty<byte>());
+            }
         }
 
         public void DisconnectPeer(ulong peerId)
@@ -229,9 +338,36 @@ namespace RaftDirectTransport
                 try
                 {
                     var tcp = _listener.AcceptTcpClient();
+                    IPAddress remoteIp = GetRemoteIp(tcp);
+
+                    if (remoteIp != null && _bannedIps.ContainsKey(remoteIp))
+                    {
+                        try { tcp.Close(); } catch { }
+                        continue;
+                    }
+
+                    if (Interlocked.Increment(ref _activeConnections) > _maxConcurrentConnections)
+                    {
+                        Interlocked.Decrement(ref _activeConnections);
+                        try { tcp.Close(); } catch { }
+                        continue;
+                    }
+
+                    if (remoteIp != null)
+                    {
+                        int ipCount = _connectionsByIp.AddOrUpdate(remoteIp, 1, (_, c) => c + 1);
+                        if (ipCount > MaxConnectionsPerIp)
+                        {
+                            DecrementIpCount(remoteIp);
+                            Interlocked.Decrement(ref _activeConnections);
+                            try { tcp.Close(); } catch { }
+                            continue;
+                        }
+                    }
+
                     tcp.NoDelay = true;
                     tcp.SendTimeout = 15000;
-                    var t = new Thread(() => ServerHandleClient(tcp))
+                    var t = new Thread(() => ServerHandleClient(tcp, remoteIp))
                     {
                         IsBackground = true,
                         Name = "RaftDirect_Peer"
@@ -249,28 +385,65 @@ namespace RaftDirectTransport
             }
         }
 
-        private void ServerHandleClient(TcpClient tcp)
+        private void ServerHandleClient(TcpClient tcp, IPAddress remoteIp)
         {
             PeerConnection peer = null;
             try
             {
                 var stream = tcp.GetStream();
-                tcp.ReceiveTimeout = 10000;
+                tcp.ReceiveTimeout = HandshakeTimeoutMs;
 
-                if (!ReadFrame(stream, out byte frameType, out byte[] payload) || frameType != FrameClientHello)
+                // 1. Check IP rate limit before handshake
+                if (remoteIp != null && IsIpRateLimited(remoteIp))
+                {
+                    byte[] rateResp = BuildServerHello(DirectHandshakeResult.RateLimited, _serverHostId, _getGameMode(), _getFriendlyFire(), "Too many failed attempts. Please wait.");
+                    WriteFrameRaw(stream, FrameServerHello, rateResp);
+                    tcp.Close();
+                    return;
+                }
+
+                // 2. Send ServerChallenge with cryptographically random nonce
+                byte[] nonce = GenerateRandomBytes(NonceBytes);
+                byte[] challengePayload = BuildServerChallenge(nonce);
+                WriteFrameRaw(stream, FrameServerChallenge, challengePayload);
+
+                // 3. Read ClientHello with strict small handshake frame limit (prevents pre-auth 16 MB OOM DoS)
+                if (!ReadFrame(stream, MaxHandshakeBytes, out byte frameType, out byte[] payload) || frameType != FrameClientHello)
                 {
                     tcp.Close();
                     return;
                 }
 
-                // Parse ClientHello
-                using var ms = new MemoryStream(payload);
-                using var br = new BinaryReader(ms, Encoding.UTF8);
-                uint magic = br.ReadUInt32();
-                ushort version = br.ReadUInt16();
-                ulong clientId = br.ReadUInt64();
-                string password = br.ReadString();
-                string playerName = br.ReadString();
+                // 4. Parse ClientHello
+                uint magic;
+                ushort version;
+                ulong clientId;
+                byte[] passwordProof;
+                string playerName;
+                byte[] steamTicket;
+
+                using (var ms = new MemoryStream(payload))
+                using (var br = new BinaryReader(ms, Encoding.UTF8))
+                {
+                    magic = br.ReadUInt32();
+                    version = br.ReadUInt16();
+                    clientId = br.ReadUInt64();
+                    int proofLen = br.ReadInt32();
+                    if (proofLen < 0 || proofLen > 128)
+                        throw new IOException("Invalid password proof length.");
+                    passwordProof = br.ReadBytes(proofLen);
+                    if (passwordProof.Length != proofLen)
+                        throw new EndOfStreamException();
+
+                    playerName = SanitizePlayerName(br.ReadString());
+
+                    int ticketLen = br.ReadInt32();
+                    if (ticketLen < 0 || ticketLen > MaxAuthTicketBytes)
+                        throw new IOException("Invalid auth ticket length.");
+                    steamTicket = br.ReadBytes(ticketLen);
+                    if (steamTicket.Length != ticketLen)
+                        throw new EndOfStreamException();
+                }
 
                 DirectHandshakeResult result = DirectHandshakeResult.Ok;
                 string errMsg = "";
@@ -278,81 +451,118 @@ namespace RaftDirectTransport
                 if (magic != ProtocolMagic || version != ProtocolVersion)
                 {
                     result = DirectHandshakeResult.VersionMismatch;
-                    errMsg = "Protocol version mismatch.";
+                    errMsg = $"Protocol version mismatch (server requires DirectTCP v{ProtocolVersion}).";
                 }
-                else if (!string.IsNullOrEmpty(_serverPassword) && password != _serverPassword)
+                else if (_bannedSteamIds.ContainsKey(clientId) || (remoteIp != null && _bannedIps.ContainsKey(remoteIp)))
                 {
-                    result = DirectHandshakeResult.BadPassword;
-                    errMsg = "Invalid server password.";
+                    result = DirectHandshakeResult.Banned;
+                    errMsg = "You are banned from this server.";
                 }
-                else if (_peers.Count >= _maxPlayers)
+                else if (!string.IsNullOrEmpty(_serverPassword))
+                {
+                    byte[] expectedProof = ComputePasswordProof(_serverPassword, nonce, clientId);
+                    if (!FixedTimeEquals(passwordProof, expectedProof))
+                    {
+                        if (remoteIp != null) RecordAuthFailure(remoteIp);
+                        result = DirectHandshakeResult.BadPassword;
+                        errMsg = "Invalid server password.";
+                    }
+                }
+
+                if (result == DirectHandshakeResult.Ok && _peers.Count >= _maxPlayers)
                 {
                     result = DirectHandshakeResult.ServerFull;
                     errMsg = "Server is full.";
                 }
-                else if (clientId == 0 || clientId == _serverHostId || _peers.ContainsKey(clientId))
+
+                if (result == DirectHandshakeResult.Ok && (clientId == 0 || clientId == _serverHostId || _peers.ContainsKey(clientId)))
                 {
                     result = DirectHandshakeResult.DuplicatePlayerId;
                     errMsg = "Player SteamID is already connected or invalid.";
                 }
 
-                // Send ServerHello
+                if (result == DirectHandshakeResult.Ok && _verifyClientAuth != null)
+                {
+                    var authRes = _verifyClientAuth(clientId, steamTicket);
+                    if (!authRes.Ok)
+                    {
+                        if (remoteIp != null) RecordAuthFailure(remoteIp);
+                        result = DirectHandshakeResult.AuthFailed;
+                        errMsg = string.IsNullOrEmpty(authRes.ErrorMessage) ? "Steam authentication failed." : authRes.ErrorMessage;
+                    }
+                }
+
+                if (result == DirectHandshakeResult.Ok)
+                {
+                    peer = new PeerConnection
+                    {
+                        PeerId = clientId,
+                        PlayerName = playerName,
+                        RemoteIp = remoteIp,
+                        Client = tcp,
+                        Stream = stream
+                    };
+
+                    if (!_peers.TryAdd(clientId, peer))
+                    {
+                        peer = null;
+                        result = DirectHandshakeResult.DuplicatePlayerId;
+                        errMsg = "Player SteamID is already connected.";
+                    }
+                }
+
+                // 5. Send ServerHello
                 byte[] helloResp = BuildServerHello(result, _serverHostId, _getGameMode(), _getFriendlyFire(), errMsg);
                 WriteFrameRaw(stream, FrameServerHello, helloResp);
 
                 if (result != DirectHandshakeResult.Ok)
                 {
-                    _logInfo($"[DirectTCP] Rejected client '{playerName}' ({clientId}): {result} ({errMsg})");
+                    _logInfo($"[DirectTCP] Rejected client '{playerName}' ({clientId}) from {remoteIp}: {result} ({errMsg})");
                     tcp.Close();
                     return;
                 }
 
-                tcp.ReceiveTimeout = 0;
-                peer = new PeerConnection
-                {
-                    PeerId = clientId,
-                    PlayerName = playerName,
-                    Client = tcp,
-                    Stream = stream
-                };
+                // Keep a finite idle timeout (60s); client sends KeepAlive every 15s
+                tcp.ReceiveTimeout = IdleReadTimeoutMs;
 
-                if (!_peers.TryAdd(clientId, peer))
-                {
-                    tcp.Close();
-                    return;
-                }
-
-                _logInfo($"[DirectTCP] Client connected: '{playerName}' (SteamID={clientId}) from {tcp.Client.RemoteEndPoint}");
-                _events.Enqueue(new DirectTransportEvent
+                _logInfo($"[DirectTCP] Client connected: '{playerName}' (SteamID={clientId}) from {remoteIp}");
+                TryEnqueueEvent(new DirectTransportEvent
                 {
                     Type = DirectEventType.ServerPeerConnected,
                     PeerId = clientId,
                     Message = playerName
-                });
+                }, isCritical: true);
 
                 // Read loop
                 while (_running && !peer.Closed)
                 {
-                    if (!ReadFrame(stream, out byte ft, out byte[] data))
+                    if (!ReadFrame(stream, MaxPayloadBytes, out byte ft, out byte[] data))
                         break;
 
                     if (ft == FrameGameData)
                     {
-                        _events.Enqueue(new DirectTransportEvent
+                        if (!TryEnqueueEvent(new DirectTransportEvent
                         {
                             Type = DirectEventType.DataReceived,
                             PeerId = clientId,
                             Payload = data
-                        });
+                        }, isCritical: false))
+                        {
+                            _logError($"[DirectTCP] Event queue overflow from peer {clientId}; disconnecting to protect server.");
+                            break;
+                        }
                     }
                     else if (ft == FrameCheatCommand)
                     {
-                        _events.Enqueue(new DirectTransportEvent
+                        if (data.Length <= MaxHandshakeBytes)
                         {
-                            Type = DirectEventType.CheatCommandReceived,
-                            PeerId = clientId,
-                            Payload = data
-                        });
+                            TryEnqueueEvent(new DirectTransportEvent
+                            {
+                                Type = DirectEventType.CheatCommandReceived,
+                                PeerId = clientId,
+                                Payload = data
+                            }, isCritical: false);
+                        }
                     }
                     else if (ft == FrameKeepAlive)
                     {
@@ -371,20 +581,23 @@ namespace RaftDirectTransport
                 {
                     _peers.TryRemove(peer.PeerId, out _);
                     ClosePeer(peer);
-                    _events.Enqueue(new DirectTransportEvent
+                    TryEnqueueEvent(new DirectTransportEvent
                     {
                         Type = DirectEventType.ServerPeerDisconnected,
                         PeerId = peer.PeerId
-                    });
+                    }, isCritical: true);
                 }
                 else
                 {
                     try { tcp.Close(); } catch { }
                 }
+
+                if (remoteIp != null) DecrementIpCount(remoteIp);
+                Interlocked.Decrement(ref _activeConnections);
             }
         }
 
-        private void ClientConnectionLoop(string host, int port, ulong clientSteamId, string password, string playerName)
+        private void ClientConnectionLoop(string host, int port, ulong clientSteamId, string password, string playerName, byte[] steamAuthTicket)
         {
             PeerConnection conn = null;
             bool handshakeSucceeded = false;
@@ -403,14 +616,58 @@ namespace RaftDirectTransport
                 tcp.EndConnect(ar);
 
                 var stream = tcp.GetStream();
-                tcp.ReceiveTimeout = 10000;
+                tcp.ReceiveTimeout = HandshakeTimeoutMs;
 
-                // Send ClientHello
-                byte[] hello = BuildClientHello(clientSteamId, password, playerName);
+                // 1. Read ServerChallenge
+                if (!ReadFrame(stream, MaxHandshakeBytes, out byte challengeFt, out byte[] challengeData))
+                    throw new IOException("Server closed connection before handshake challenge.");
+
+                if (challengeFt == FrameServerHello)
+                {
+                    // Server rejected early (e.g., RateLimited)
+                    using var earlyMs = new MemoryStream(challengeData);
+                    using var earlyBr = new BinaryReader(earlyMs, Encoding.UTF8);
+                    var earlyRes = (DirectHandshakeResult)earlyBr.ReadByte();
+                    earlyBr.ReadUInt64();
+                    earlyBr.ReadInt32();
+                    earlyBr.ReadBoolean();
+                    string earlyErr = earlyBr.ReadString();
+                    tcp.Close();
+                    TryEnqueueEvent(new DirectTransportEvent
+                    {
+                        Type = DirectEventType.ClientHandshakeCompleted,
+                        HandshakeResult = earlyRes,
+                        Message = earlyErr
+                    }, isCritical: true);
+                    return;
+                }
+
+                if (challengeFt != FrameServerChallenge)
+                    throw new IOException("Invalid handshake challenge from server (version mismatch?).");
+
+                uint serverMagic;
+                ushort serverVersion;
+                byte[] nonce;
+                using (var cms = new MemoryStream(challengeData))
+                using (var cbr = new BinaryReader(cms, Encoding.UTF8))
+                {
+                    serverMagic = cbr.ReadUInt32();
+                    serverVersion = cbr.ReadUInt16();
+                    int nonceLen = cbr.ReadInt32();
+                    if (serverMagic != ProtocolMagic || serverVersion != ProtocolVersion || nonceLen != NonceBytes)
+                        throw new IOException($"Incompatible server protocol (expected v{ProtocolVersion}).");
+                    nonce = cbr.ReadBytes(nonceLen);
+                    if (nonce.Length != nonceLen)
+                        throw new EndOfStreamException();
+                }
+
+                // 2. Compute HMAC password proof and send ClientHello
+                byte[] proof = ComputePasswordProof(password ?? "", nonce, clientSteamId);
+                byte[] hello = BuildClientHello(clientSteamId, proof, playerName, steamAuthTicket);
                 WriteFrameRaw(stream, FrameClientHello, hello);
 
-                // Read ServerHello
-                if (!ReadFrame(stream, out byte ft, out byte[] resp) || ft != FrameServerHello)
+                // 3. Read ServerHello
+                if (!ReadFrame(stream, MaxHandshakeBytes, out byte ft, out byte[] resp) || ft != FrameServerHello)
                     throw new IOException("Invalid handshake response from server.");
 
                 using var ms = new MemoryStream(resp);
@@ -424,16 +681,16 @@ namespace RaftDirectTransport
                 if (result != DirectHandshakeResult.Ok)
                 {
                     tcp.Close();
-                    _events.Enqueue(new DirectTransportEvent
+                    TryEnqueueEvent(new DirectTransportEvent
                     {
                         Type = DirectEventType.ClientHandshakeCompleted,
                         HandshakeResult = result,
                         Message = errMsg
-                    });
+                    }, isCritical: true);
                     return;
                 }
 
-                tcp.ReceiveTimeout = 0;
+                tcp.ReceiveTimeout = IdleReadTimeoutMs;
                 conn = new PeerConnection
                 {
                     PeerId = hostId,
@@ -445,47 +702,47 @@ namespace RaftDirectTransport
                 handshakeSucceeded = true;
 
                 _logInfo($"[DirectTCP] Handshake OK! ServerHostID={hostId:X}, Mode={gameMode}, FriendlyFire={friendlyFire}");
-                _events.Enqueue(new DirectTransportEvent
+                TryEnqueueEvent(new DirectTransportEvent
                 {
                     Type = DirectEventType.ClientHandshakeCompleted,
                     PeerId = hostId,
                     HandshakeResult = DirectHandshakeResult.Ok,
                     GameMode = gameMode,
                     FriendlyFire = friendlyFire
-                });
+                }, isCritical: true);
 
                 // Read loop
                 while (_running && !conn.Closed)
                 {
-                    if (!ReadFrame(stream, out byte frameType, out byte[] data))
+                    if (!ReadFrame(stream, MaxPayloadBytes, out byte frameType, out byte[] data))
                         break;
 
                     if (frameType == FrameGameData)
                     {
-                        _events.Enqueue(new DirectTransportEvent
+                        TryEnqueueEvent(new DirectTransportEvent
                         {
                             Type = DirectEventType.DataReceived,
                             PeerId = hostId,
                             Payload = data
-                        });
+                        }, isCritical: false);
                     }
                     else if (frameType == FrameCheatSync)
                     {
-                        _events.Enqueue(new DirectTransportEvent
+                        TryEnqueueEvent(new DirectTransportEvent
                         {
                             Type = DirectEventType.CheatSyncReceived,
                             PeerId = hostId,
                             Payload = data
-                        });
+                        }, isCritical: false);
                     }
                     else if (frameType == FrameCheatReply)
                     {
-                        _events.Enqueue(new DirectTransportEvent
+                        TryEnqueueEvent(new DirectTransportEvent
                         {
                             Type = DirectEventType.CheatReplyReceived,
                             PeerId = hostId,
                             Payload = data
-                        });
+                        }, isCritical: false);
                     }
                 }
             }
@@ -494,12 +751,12 @@ namespace RaftDirectTransport
                 if (!handshakeSucceeded)
                 {
                     _logError($"[DirectTCP] Failed to connect: {ex.Message}");
-                    _events.Enqueue(new DirectTransportEvent
+                    TryEnqueueEvent(new DirectTransportEvent
                     {
                         Type = DirectEventType.ClientHandshakeCompleted,
                         HandshakeResult = DirectHandshakeResult.ConnectionFailed,
                         Message = ex.Message
-                    });
+                    }, isCritical: true);
                 }
                 else if (_running)
                 {
@@ -512,24 +769,44 @@ namespace RaftDirectTransport
                 _serverConn = null;
                 if (handshakeSucceeded)
                 {
-                    _events.Enqueue(new DirectTransportEvent
+                    TryEnqueueEvent(new DirectTransportEvent
                     {
                         Type = DirectEventType.ClientDisconnected,
                         PeerId = conn?.PeerId ?? 0
-                    });
+                    }, isCritical: true);
                 }
             }
         }
 
-        private static byte[] BuildClientHello(ulong steamId, string password, string playerName)
+        private static byte[] BuildServerChallenge(byte[] nonce)
         {
             using var ms = new MemoryStream();
             using var bw = new BinaryWriter(ms, Encoding.UTF8);
             bw.Write(ProtocolMagic);
             bw.Write(ProtocolVersion);
+            bw.Write(nonce.Length);
+            bw.Write(nonce);
+            bw.Flush();
+            return ms.ToArray();
+        }
+
+        private static byte[] BuildClientHello(ulong steamId, byte[] passwordProof, string playerName, byte[] steamAuthTicket)
+        {
+            byte[] proof = passwordProof ?? Array.Empty<byte>();
+            byte[] ticket = steamAuthTicket ?? Array.Empty<byte>();
+            if (ticket.Length > MaxAuthTicketBytes)
+                Array.Resize(ref ticket, MaxAuthTicketBytes);
+
+            using var ms = new MemoryStream();
+            using var bw = new BinaryWriter(ms, Encoding.UTF8);
+            bw.Write(ProtocolMagic);
+            bw.Write(ProtocolVersion);
             bw.Write(steamId);
-            bw.Write(password ?? "");
-            bw.Write(playerName ?? "Player");
+            bw.Write(proof.Length);
+            bw.Write(proof);
+            bw.Write(SanitizePlayerName(playerName));
+            bw.Write(ticket.Length);
+            bw.Write(ticket);
             bw.Flush();
             return ms.ToArray();
         }
@@ -545,6 +822,114 @@ namespace RaftDirectTransport
             bw.Write(message ?? "");
             bw.Flush();
             return ms.ToArray();
+        }
+
+        private static byte[] ComputePasswordProof(string password, byte[] nonce, ulong clientId)
+        {
+            byte[] key = Encoding.UTF8.GetBytes(password ?? "");
+            using var hmac = new HMACSHA256(key);
+            using var ms = new MemoryStream();
+            using (var bw = new BinaryWriter(ms, Encoding.UTF8, leaveOpen: true))
+            {
+                bw.Write(nonce);
+                bw.Write(clientId);
+                bw.Write(Encoding.ASCII.GetBytes("RFT2-AUTH"));
+            }
+            return hmac.ComputeHash(ms.ToArray());
+        }
+
+        private static byte[] GenerateRandomBytes(int length)
+        {
+            byte[] buf = new byte[length];
+            using var rng = RandomNumberGenerator.Create();
+            rng.GetBytes(buf);
+            return buf;
+        }
+
+        public static bool FixedTimeEquals(byte[] a, byte[] b)
+        {
+            if (a == null || b == null || a.Length != b.Length) return false;
+            int diff = 0;
+            for (int i = 0; i < a.Length; i++)
+                diff |= a[i] ^ b[i];
+            return diff == 0;
+        }
+
+        public static string SanitizePlayerName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return "Player";
+            var sb = new StringBuilder(Math.Min(name.Length, MaxPlayerNameLength));
+            foreach (char c in name)
+            {
+                if (c < 0x20 || c == 0x7F) continue; // strip CR/LF/ESC and control chars
+                sb.Append(c);
+                if (sb.Length >= MaxPlayerNameLength) break;
+            }
+            string clean = sb.ToString().Trim();
+            return string.IsNullOrEmpty(clean) ? "Player" : clean;
+        }
+
+        private static IPAddress NormalizeIp(IPAddress ip)
+        {
+            if (ip == null) return null;
+            return ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4() : ip;
+        }
+
+        private static IPAddress GetRemoteIp(TcpClient tcp)
+        {
+            try
+            {
+                if (tcp?.Client?.RemoteEndPoint is IPEndPoint ep)
+                    return NormalizeIp(ep.Address);
+            }
+            catch { }
+            return null;
+        }
+
+        private void DecrementIpCount(IPAddress ip)
+        {
+            if (ip == null) return;
+            if (_connectionsByIp.TryGetValue(ip, out int cur))
+            {
+                if (cur <= 1) _connectionsByIp.TryRemove(ip, out _);
+                else _connectionsByIp.TryUpdate(ip, cur - 1, cur);
+            }
+        }
+
+        private bool IsIpRateLimited(IPAddress ip)
+        {
+            if (!_authFailuresByIp.TryGetValue(ip, out var tracker)) return false;
+            lock (tracker)
+            {
+                if (DateTime.UtcNow - tracker.WindowStartUtc > AuthFailureWindow)
+                {
+                    tracker.Count = 0;
+                    tracker.WindowStartUtc = DateTime.UtcNow;
+                    return false;
+                }
+                return tracker.Count >= MaxAuthFailuresPerWindow;
+            }
+        }
+
+        private void RecordAuthFailure(IPAddress ip)
+        {
+            var tracker = _authFailuresByIp.GetOrAdd(ip, _ => new AuthFailureTracker
+            {
+                Count = 0,
+                WindowStartUtc = DateTime.UtcNow
+            });
+            lock (tracker)
+            {
+                if (DateTime.UtcNow - tracker.WindowStartUtc > AuthFailureWindow)
+                {
+                    tracker.Count = 1;
+                    tracker.WindowStartUtc = DateTime.UtcNow;
+                }
+                else
+                {
+                    tracker.Count++;
+                }
+            }
         }
 
         private void SendFrameSafe(PeerConnection peer, byte frameType, byte[] payload)
@@ -579,7 +964,7 @@ namespace RaftDirectTransport
             stream.Flush();
         }
 
-        private static bool ReadFrame(NetworkStream stream, out byte frameType, out byte[] payload)
+        private static bool ReadFrame(NetworkStream stream, int maxBytes, out byte frameType, out byte[] payload)
         {
             frameType = 0;
             payload = null;
@@ -589,8 +974,8 @@ namespace RaftDirectTransport
 
             frameType = header[0];
             int len = header[1] | (header[2] << 8) | (header[3] << 16) | (header[4] << 24);
-            if (len < 0 || len > MaxPayloadBytes)
-                throw new IOException($"Invalid frame length: {len}");
+            if (len < 0 || len > maxBytes)
+                throw new IOException($"Invalid frame length: {len} (max {maxBytes})");
 
             if (len == 0)
             {

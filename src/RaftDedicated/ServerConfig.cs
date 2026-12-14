@@ -18,12 +18,15 @@ namespace RaftDedicated
         public string Transport { get; set; } = "playfab";
         public int DirectPort { get; set; } = 27015;
         public int MaxPlayers { get; set; } = 10;
+        public bool RequireSteamAuth { get; set; } = true;
         public bool IsDirectTransport => string.Equals(Transport, "direct", StringComparison.OrdinalIgnoreCase);
         public int TargetFps { get; set; } = 30;
         public int AutoSaveMinutes { get; set; } = 10;
         public bool PauseWhenEmpty { get; set; } = false;
         public bool HideHostPlayer { get; set; } = true;
         public int ControlPort { get; set; } = 27099;
+        public string ControlToken { get; set; } = "";
+        public string ControlTokenFile { get; set; } = "";
         public string StatusFile { get; set; } = "";
         public string AdminSteamIds { get; set; } = "";
 
@@ -56,6 +59,8 @@ namespace RaftDedicated
                 "TCP listen port when Transport=direct.");
             var maxPlayersEntry = cfg.Bind("Network", "MaxPlayers", 10,
                 "Maximum simultaneous players in Direct TCP mode.");
+            var requireSteamAuthEntry = cfg.Bind("Network", "RequireSteamAuth", true,
+                "Require valid Steam Auth Session Ticket in Direct TCP mode to prevent SteamID spoofing.");
 
             var fpsEntry = cfg.Bind("Performance", "TargetFps", 30,
                 "Server simulation tick rate / target FPS (recommended: 20-60).");
@@ -85,17 +90,25 @@ namespace RaftDedicated
             c.Transport = GetOverride("-transport", "RAFT_TRANSPORT", transportEntry.Value).Trim().ToLowerInvariant();
             c.DirectPort = ParseInt(GetOverride("-direct-port", "RAFT_DIRECT_PORT", directPortEntry.Value.ToString()), 27015, 1, 65535);
             c.MaxPlayers = ParseInt(GetOverride("-max-players", "RAFT_MAX_PLAYERS", maxPlayersEntry.Value.ToString()), 10, 1, 64);
+            c.RequireSteamAuth = ParseBool(GetOverride("-require-steam-auth", "RAFT_REQUIRE_STEAM_AUTH", requireSteamAuthEntry.Value.ToString()), requireSteamAuthEntry.Value);
             c.TargetFps = ParseInt(GetOverride("-fps", "RAFT_FPS", fpsEntry.Value.ToString()), 30, 5, 120);
             c.AutoSaveMinutes = ParseInt(GetOverride("-autosave", "RAFT_AUTOSAVE_MINUTES", autoSaveEntry.Value.ToString()), 10, 0, 1440);
             c.PauseWhenEmpty = ParseBool(GetOverride("-pause-empty", "RAFT_PAUSE_EMPTY", pauseEmptyEntry.Value.ToString()), pauseEmptyEntry.Value);
             c.HideHostPlayer = ParseBool(GetOverride("-hide-host", "RAFT_HIDE_HOST", hideHostEntry.Value.ToString()), hideHostEntry.Value);
             c.ControlPort = ParseInt(GetOverride("-control-port", "RAFT_CONTROL_PORT", portEntry.Value.ToString()), 27099, 0, 65535);
+            c.ControlToken = Environment.GetEnvironmentVariable("RAFT_CONTROL_TOKEN") ?? "";
+            c.ControlTokenFile = GetOverride("-control-token-file", "RAFT_CONTROL_TOKEN_FILE", "");
             c.StatusFile = GetOverride("-status-file", "RAFT_STATUS_FILE", statusFileEntry.Value);
             c.AdminSteamIds = GetOverride("-admins", "RAFT_ADMINS", adminsEntry.Value);
 
             if (string.IsNullOrWhiteSpace(c.StatusFile))
             {
                 c.StatusFile = Path.Combine(BepInEx.Paths.BepInExRootPath, "raft_server_status.json");
+            }
+            if (string.IsNullOrWhiteSpace(c.ControlTokenFile))
+            {
+                string statusDir = Path.GetDirectoryName(c.StatusFile);
+                c.ControlTokenFile = Path.Combine(string.IsNullOrEmpty(statusDir) ? BepInEx.Paths.BepInExRootPath : statusDir, ".rcon_token");
             }
 
             return c;

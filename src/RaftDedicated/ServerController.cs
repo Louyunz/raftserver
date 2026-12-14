@@ -62,8 +62,12 @@ namespace RaftDedicated
             LoadAdmins();
             CheatSyncManager.IsAdminResolver = IsAdmin;
             CheatSyncManager.OnServerCheatCommand = HandleClientCheatCommand;
-            _cmdServer = new CommandServer(Plugin.ServerConfig.ControlPort);
+            _cmdServer = new CommandServer(
+                Plugin.ServerConfig.ControlPort,
+                Plugin.ServerConfig.ControlTokenFile,
+                Plugin.ServerConfig.ControlToken);
             _cmdServer.Start();
+            DirectTransportManager.OnServerTransportStarted = ApplyBanListToTransport;
             WriteStatusFile("initializing");
         }
 
@@ -155,8 +159,15 @@ namespace RaftDedicated
             saveAndLoad.CreateNecessaryLoadDirectories();
             saveAndLoad.ConvertAllOldSavesToNewFormat();
 
+            string safeWorldName = SanitizeWorldName(cfg.WorldName);
+            if (string.IsNullOrEmpty(safeWorldName))
+            {
+                Plugin.Log.LogError($"[Save] Invalid WorldName '{cfg.WorldName}' (must not contain path separators or traversal characters).");
+                return false;
+            }
+
             Plugin.Log.LogInfo($"[Save] Scanning worlds in: {SaveAndLoad.WorldPath}");
-            RGD_Game loadedWorld = FindWorldSave(cfg.WorldName, out string matchedFolderName);
+            RGD_Game loadedWorld = FindWorldSave(safeWorldName, out string matchedFolderName);
 
             if (loadedWorld != null)
             {
@@ -167,14 +178,14 @@ namespace RaftDedicated
             }
             else if (cfg.CreateIfMissing)
             {
-                Plugin.Log.LogInfo($"[Save] World '{cfg.WorldName}' not found. Creating new {cfg.GameMode} world...");
+                Plugin.Log.LogInfo($"[Save] World '{safeWorldName}' not found. Creating new {cfg.GameMode} world...");
                 GameModeValueManager.SelectCurrentGameMode(cfg.GameMode);
                 GameManager.IsInNewGame = true;
-                SaveAndLoad.CurrentGameFileName = cfg.WorldName.TrimEnd();
+                SaveAndLoad.CurrentGameFileName = safeWorldName;
             }
             else
             {
-                Plugin.Log.LogError($"[Save] World '{cfg.WorldName}' not found in '{SaveAndLoad.WorldPath}' and CreateIfMissing=false.");
+                Plugin.Log.LogError($"[Save] World '{safeWorldName}' not found in '{SaveAndLoad.WorldPath}' and CreateIfMissing=false.");
                 return false;
             }
 
@@ -570,7 +581,7 @@ namespace RaftDedicated
             switch (cmd)
             {
                 case "help":
-                    return "Server: status, code, list, save, say <msg>, kick <name|id>, pause, resume, fps <5-120>, admin <list|add|remove>, stop\n" +
+                    return "Server: status, code, list, save, say <msg>, kick <name|id>, ban <name|id|ip>, unban <id|ip>, banlist, pause, resume, fps <5-120>, admin <list|add|remove>, stop\n" +
                            "Cheats: wave <amp|calm|normal|storm|tsunami|mega|reset>, time <0-24|day|noon|sunset|night|freeze|unfreeze|speed <n>>, " +
                            "weather <calm|fog|bigwaves|rain|snow|snowrough|lock|unlock>, god <on|off>, heal, timescale <0.1-5>, cheat";
 
@@ -649,6 +660,93 @@ namespace RaftDedicated
                         }
                     }
                     return $"Player '{arg}' not found.";
+                }
+
+                case "ban":
+                {
+                    if (string.IsNullOrWhiteSpace(arg)) return "Usage: ban <playerName|steamId|ip>";
+                    var transport = DirectTransportManager.Transport;
+                    if (transport == null || !DirectTransportManager.IsDirectActive)
+                        return "Ban list is only supported in Direct TCP mode.";
+
+                    var net = ComponentManager<Raft_Network>.Value;
+                    if (net != null && net.remoteUsers != null)
+                    {
+                        foreach (var kv in net.remoteUsers)
+                        {
+                            if (kv.Value == null || kv.Value.IsLocalPlayer) continue;
+                            string hexId = kv.Key.Id.ToString("X");
+                            string decId = kv.Key.Id.ToString();
+                            if (string.Equals(kv.Value.visualName, arg, StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(hexId, arg, StringComparison.OrdinalIgnoreCase)
+                                || string.Equals(decId, arg, StringComparison.OrdinalIgnoreCase))
+                            {
+                                var ip = transport.GetPeerIp(kv.Key.Id);
+                                transport.BanSteamId(kv.Key.Id);
+                                if (ip != null) transport.BanIp(ip);
+                                SaveBanListFromTransport(transport);
+                                net.SendP2P(kv.Key, new Message(Messages.KickUser), EP2PSend.k_EP2PSendReliable, NetworkChannel.Channel_Game);
+                                transport.DisconnectPeer(kv.Key.Id);
+                                Plugin.Log.LogInfo($"[Admin] Banned player '{kv.Value.visualName}' (SteamID={decId}, IP={ip}).");
+                                return $"Banned '{kv.Value.visualName}' (SteamID={decId}, IP={ip}).";
+                            }
+                        }
+                    }
+
+                    if (ulong.TryParse(arg, out ulong rawId) && rawId != 0)
+                    {
+                        transport.BanSteamId(rawId);
+                        SaveBanListFromTransport(transport);
+                        transport.DisconnectPeer(rawId);
+                        Plugin.Log.LogInfo($"[Admin] Banned SteamID {rawId}.");
+                        return $"Banned SteamID {rawId}.";
+                    }
+
+                    if (System.Net.IPAddress.TryParse(arg, out var parsedIp))
+                    {
+                        transport.BanIp(parsedIp);
+                        SaveBanListFromTransport(transport);
+                        Plugin.Log.LogInfo($"[Admin] Banned IP {parsedIp}.");
+                        return $"Banned IP {parsedIp}.";
+                    }
+
+                    return $"Player/SteamID/IP '{arg}' not found or invalid.";
+                }
+
+                case "unban":
+                {
+                    if (string.IsNullOrWhiteSpace(arg)) return "Usage: unban <steamId|ip>";
+                    var transport = DirectTransportManager.Transport;
+                    if (transport == null || !DirectTransportManager.IsDirectActive)
+                        return "Ban list is only supported in Direct TCP mode.";
+
+                    bool removed = false;
+                    if (ulong.TryParse(arg, out ulong rawId))
+                        removed = transport.UnbanSteamId(rawId);
+                    else if (System.Net.IPAddress.TryParse(arg, out var parsedIp))
+                        removed = transport.UnbanIp(parsedIp);
+
+                    if (removed)
+                    {
+                        SaveBanListFromTransport(transport);
+                        Plugin.Log.LogInfo($"[Admin] Unbanned '{arg}'.");
+                        return $"Unbanned '{arg}'.";
+                    }
+                    return $"'{arg}' was not in the ban list.";
+                }
+
+                case "banlist":
+                {
+                    var transport = DirectTransportManager.Transport;
+                    if (transport == null || !DirectTransportManager.IsDirectActive)
+                        return "Ban list is only supported in Direct TCP mode.";
+
+                    var sb = new StringBuilder();
+                    foreach (var id in transport.GetBannedSteamIds())
+                        sb.AppendLine($"SteamID: {id}");
+                    foreach (var ip in transport.GetBannedIps())
+                        sb.AppendLine($"IP: {ip}");
+                    return sb.Length == 0 ? "Ban list is empty." : sb.ToString().TrimEnd();
                 }
 
                 case "pause":
@@ -1251,6 +1349,77 @@ namespace RaftDedicated
             catch
             {
                 // Non-fatal
+            }
+        }
+
+        private static string SanitizeWorldName(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return null;
+            string trimmed = raw.Trim();
+            if (trimmed == "." || trimmed == ".." || trimmed.Contains("..")
+                || trimmed.Contains("/") || trimmed.Contains("\\"))
+                return null;
+            foreach (char c in Path.GetInvalidFileNameChars())
+            {
+                if (trimmed.IndexOf(c) >= 0) return null;
+            }
+            return trimmed;
+        }
+
+        private string GetBanListPath()
+        {
+            string statusPath = Plugin.ServerConfig?.StatusFile;
+            string dir = !string.IsNullOrWhiteSpace(statusPath) ? Path.GetDirectoryName(statusPath) : BepInEx.Paths.BepInExRootPath;
+            return Path.Combine(string.IsNullOrEmpty(dir) ? BepInEx.Paths.BepInExRootPath : dir, "banlist.txt");
+        }
+
+        private void ApplyBanListToTransport(DirectTcpTransport transport)
+        {
+            if (transport == null) return;
+            string path = GetBanListPath();
+            if (!File.Exists(path)) return;
+            try
+            {
+                foreach (string rawLine in File.ReadAllLines(path, Encoding.UTF8))
+                {
+                    string line = rawLine.Trim();
+                    if (string.IsNullOrEmpty(line) || line.StartsWith("#")) continue;
+                    if (line.StartsWith("steam:", StringComparison.OrdinalIgnoreCase)
+                        && ulong.TryParse(line.Substring(6).Trim(), out ulong sid))
+                    {
+                        transport.BanSteamId(sid);
+                    }
+                    else if (line.StartsWith("ip:", StringComparison.OrdinalIgnoreCase)
+                        && System.Net.IPAddress.TryParse(line.Substring(3).Trim(), out var ip))
+                    {
+                        transport.BanIp(ip);
+                    }
+                }
+                Plugin.Log.LogInfo($"[Admin] Loaded ban list from {path}.");
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"[Admin] Failed to load ban list: {ex.Message}");
+            }
+        }
+
+        private void SaveBanListFromTransport(DirectTcpTransport transport)
+        {
+            if (transport == null) return;
+            try
+            {
+                string path = GetBanListPath();
+                var sb = new StringBuilder();
+                sb.AppendLine("# RaftDedicated Ban List (steam:<SteamID64> or ip:<IPAddress>)");
+                foreach (var sid in transport.GetBannedSteamIds())
+                    sb.AppendLine($"steam:{sid}");
+                foreach (var ip in transport.GetBannedIps())
+                    sb.AppendLine($"ip:{ip}");
+                File.WriteAllText(path, sb.ToString(), new UTF8Encoding(false));
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log.LogWarning($"[Admin] Failed to save ban list: {ex.Message}");
             }
         }
 

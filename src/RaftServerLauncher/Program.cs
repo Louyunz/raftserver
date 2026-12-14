@@ -67,7 +67,9 @@ namespace RaftServerLauncher
             // Single-shot RCON command mode: --send "status"
             if (cli.TryGetValue("send", out string sendCmd))
             {
-                string reply = await SendControlCommandAsync(cfg.ControlPort, sendCmd);
+                if (!string.IsNullOrWhiteSpace(cfg.GameDir) && !Path.IsPathRooted(cfg.GameDir))
+                    cfg.GameDir = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, cfg.GameDir));
+                string reply = await SendControlCommandAsync(cfg.ControlPort, sendCmd, ResolveRconToken(cfg));
                 Console.WriteLine(reply);
                 return reply.StartsWith("ERROR:") ? 1 : 0;
             }
@@ -142,7 +144,7 @@ namespace RaftServerLauncher
 
                     _ = Task.Run(async () =>
                     {
-                        string reply = await SendControlCommandAsync(cfg.ControlPort, "stop");
+                        string reply = await SendControlCommandAsync(cfg.ControlPort, "stop", ResolveRconToken(cfg));
                         if (activeUi != null) activeUi.WriteCommandResult("stop", reply);
                         else Console.WriteLine($"[Result] {reply}");
                         cts.Cancel();
@@ -180,7 +182,7 @@ namespace RaftServerLauncher
                 if (!shutdownRequested)
                 {
                     shutdownRequested = true;
-                    try { SendControlCommandAsync(cfg.ControlPort, "stop").GetAwaiter().GetResult(); } catch { }
+                    try { SendControlCommandAsync(cfg.ControlPort, "stop", ResolveRconToken(cfg)).GetAwaiter().GetResult(); } catch { }
                 }
             };
 
@@ -248,7 +250,7 @@ namespace RaftServerLauncher
             }
 
             // Probe server status immediately
-            string initStatus = await SendControlCommandAsync(cfg.ControlPort, "status", cts.Token);
+            string initStatus = await SendControlCommandAsync(cfg.ControlPort, "status", ResolveRconToken(cfg), cts.Token);
             ui.WriteCommandResult("status", initStatus);
 
             Task tailTask = !string.IsNullOrEmpty(bepLog)
@@ -299,7 +301,7 @@ namespace RaftServerLauncher
                     ui.WriteSystemLine("[Console] Detached from server console (server keeps running).");
                     return false;
                 }
-                bool keepRunning = await ExecuteInteractiveCommandAsync(cfg.ControlPort, cmd, ui, cts.Token, () =>
+                bool keepRunning = await ExecuteInteractiveCommandAsync(cfg, cmd, ui, cts.Token, () =>
                 {
                     sawRunning = true;
                 });
@@ -375,18 +377,12 @@ namespace RaftServerLauncher
                 "-status-file", statusFile
             };
 
-            if (!string.IsNullOrEmpty(cfg.Password))
-            {
-                raftArgs.Add("-password");
-                raftArgs.Add(cfg.Password);
-            }
-
+            // Security: pass password via environment variable instead of CLI args (prevents exposure in `ps aux`)
             if (!string.IsNullOrWhiteSpace(cfg.AdminSteamIds))
             {
                 raftArgs.Add("-admins");
                 raftArgs.Add(cfg.AdminSteamIds);
             }
-
             if (!string.IsNullOrWhiteSpace(cfg.SavePath))
             {
                 string fullSavePath = Path.GetFullPath(cfg.SavePath);
@@ -402,6 +398,11 @@ namespace RaftServerLauncher
                 RedirectStandardOutput = false,
                 RedirectStandardError = false
             };
+
+            if (!string.IsNullOrEmpty(cfg.Password))
+            {
+                psi.Environment["RAFT_PASSWORD"] = cfg.Password;
+            }
 
             bool isWindows = RuntimeInformation.IsOSPlatform(OSPlatform.Windows);
             if (isWindows)
@@ -478,7 +479,7 @@ namespace RaftServerLauncher
             }
 
             var consoleTask = ui.RunInputLoopAsync(
-                cmd => ExecuteInteractiveCommandAsync(cfg.ControlPort, cmd, ui, sessionCts.Token, NotifyStopAccepted),
+                cmd => ExecuteInteractiveCommandAsync(cfg, cmd, ui, sessionCts.Token, NotifyStopAccepted),
                 sessionCts.Token);
 
             await proc.WaitForExitAsync();
@@ -513,7 +514,7 @@ namespace RaftServerLauncher
         }
 
         private static async Task<bool> ExecuteInteractiveCommandAsync(
-            int controlPort,
+            LauncherConfig cfg,
             string cmd,
             InteractiveConsole ui,
             CancellationToken ct,
@@ -526,14 +527,14 @@ namespace RaftServerLauncher
                 return true;
             }
 
-            string reply = await SendControlCommandAsync(controlPort, cmd, ct);
+            string reply = await SendControlCommandAsync(cfg.ControlPort, cmd, ResolveRconToken(cfg), ct);
 
             if (cmd.Equals("help", StringComparison.OrdinalIgnoreCase))
             {
                 const string localHint = "Local console: clear/cls, Tab autocomplete, Up/Down history, Ctrl+C graceful stop";
                 if (reply.StartsWith("ERROR:", StringComparison.OrdinalIgnoreCase))
                 {
-                    reply = "Server commands (available once booted): status, code, list, save, say <msg>, kick <name|id>, pause, resume, fps <5-120>, stop\n"
+                    reply = "Server commands (available once booted): status, code, list, save, say <msg>, kick <name|id>, ban <name|id|ip>, unban <id|ip>, banlist, pause, resume, fps <5-120>, admin <list|add|remove>, stop\n"
                           + "Cheat commands: wave <amp|calm|normal|storm|tsunami|mega|reset>, time <0-24|day|noon|sunset|night|freeze|unfreeze|speed <n>>, weather <calm|fog|bigwaves|rain|snow|lock|unlock>, god <on|off>, heal, timescale <0.1-5>, cheat\n"
                           + localHint;
                 }
@@ -648,7 +649,37 @@ namespace RaftServerLauncher
             }
         }
 
-        private static async Task<string> SendControlCommandAsync(int port, string command, CancellationToken ct = default)
+        private static string ResolveRconToken(LauncherConfig cfg)
+        {
+            string envToken = Environment.GetEnvironmentVariable("RAFT_CONTROL_TOKEN");
+            if (!string.IsNullOrWhiteSpace(envToken)) return envToken.Trim();
+
+            var candidates = new List<string>();
+            string envFile = Environment.GetEnvironmentVariable("RAFT_CONTROL_TOKEN_FILE");
+            if (!string.IsNullOrWhiteSpace(envFile)) candidates.Add(envFile);
+            if (!string.IsNullOrWhiteSpace(cfg?.GameDir))
+            {
+                candidates.Add(Path.Combine(cfg.GameDir, ".rcon_token"));
+                candidates.Add(Path.Combine(cfg.GameDir, "BepInEx", ".rcon_token"));
+            }
+            candidates.Add(Path.Combine(AppContext.BaseDirectory, ".rcon_token"));
+
+            foreach (string path in candidates)
+            {
+                try
+                {
+                    if (File.Exists(path))
+                    {
+                        string t = File.ReadAllText(path, Encoding.UTF8).Trim();
+                        if (!string.IsNullOrEmpty(t)) return t;
+                    }
+                }
+                catch { }
+            }
+            return "";
+        }
+
+        private static async Task<string> SendControlCommandAsync(int port, string command, string authToken = "", CancellationToken ct = default)
         {
             if (port <= 0) return "ERROR: ControlPort is disabled.";
             try
@@ -662,10 +693,17 @@ namespace RaftServerLauncher
                 using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
                 using var reader = new StreamReader(stream, Encoding.UTF8);
 
-                await writer.WriteLineAsync(command);
-
                 using var readCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 readCts.CancelAfter(TimeSpan.FromSeconds(20));
+
+                await writer.WriteLineAsync("AUTH " + (authToken ?? ""));
+                string authResp = await reader.ReadLineAsync(readCts.Token);
+                if (!string.Equals(authResp?.Trim(), "AUTH_OK", StringComparison.Ordinal))
+                {
+                    return string.IsNullOrEmpty(authResp) ? "ERROR: RCON authentication failed." : authResp;
+                }
+
+                await writer.WriteLineAsync(command);
 
                 var sb = new StringBuilder();
                 while (true)

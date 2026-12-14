@@ -1,7 +1,9 @@
 using System;
 using System.Collections;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Threading;
 using HarmonyLib;
 using Steamworks;
 using Unity.Collections;
@@ -25,6 +27,7 @@ namespace RaftDirectTransport
         public static bool IsServerMode { get; private set; }
         public static int ConfiguredServerPort { get; set; } = 27015;
         public static int ConfiguredMaxPlayers { get; set; } = 10;
+        public static bool RequireSteamAuth { get; set; } = true;
         public static string LastStatusMessage { get; private set; } = "";
         public static bool IsConnecting { get; private set; }
 
@@ -32,8 +35,15 @@ namespace RaftDirectTransport
         public static Action<string> LogInfo = msg => Debug.Log(msg);
         public static Action<string> LogError = msg => Debug.LogError(msg);
         public static Action OnPeersChanged;
+        public static Action<DirectTcpTransport> OnServerTransportStarted;
 
         private static readonly byte[] DecompressScratch = new byte[10485760];
+        private static readonly ConcurrentQueue<Action> _mainThreadActions = new ConcurrentQueue<Action>();
+        private static readonly HashSet<ulong> _worldRequestedPeers = new HashSet<ulong>();
+        private static readonly HashSet<ulong> _playerJoinedPeers = new HashSet<ulong>();
+        private static readonly HashSet<ulong> _steamAuthedPeers = new HashSet<ulong>();
+        private static HAuthTicket _activeClientAuthTicket = HAuthTicket.Invalid;
+        private static float _keepAliveTimer;
 
         // Cached reflection members for Raft_Network private fields & methods
         private static readonly FieldInfo F_isHost = AccessTools.Field(typeof(Raft_Network), "isHost");
@@ -55,10 +65,11 @@ namespace RaftDirectTransport
         private static readonly MethodInfo M_OnDisconnect = AccessTools.Method(typeof(Raft_Network), "OnDisconnect");
         private static readonly MethodInfo M_LoadScene = AccessTools.Method(typeof(Raft_Network), "LoadScene");
 
-        public static void EnableDirectServer(int port, int maxPlayers)
+        public static void EnableDirectServer(int port, int maxPlayers, bool requireSteamAuth = true)
         {
             ConfiguredServerPort = port;
             ConfiguredMaxPlayers = maxPlayers;
+            RequireSteamAuth = requireSteamAuth;
             IsServerMode = true;
             IsDirectActive = true;
             LastStatusMessage = $"Direct TCP server configured on port {port}";
@@ -85,13 +96,29 @@ namespace RaftDirectTransport
             // Use real SteamID64 as Network_UserId so saves & achievements remain 100% authentic!
             F_localSteamID.SetValue(net, new Network_UserId(steamId));
 
+            // Acquire Steam Auth Session Ticket on main thread to prove SteamID ownership to server
+            byte[] authTicket = AcquireLocalSteamAuthTicket();
+
             Transport = new DirectTcpTransport(LogInfo, LogError);
-            Transport.ConnectClient(host, port, steamId, password ?? "", playerName);
+            Transport.ConnectClient(host, port, steamId, password ?? "", playerName, authTicket);
         }
 
         public static void StopDirectSession()
         {
             IsConnecting = false;
+            CancelLocalSteamAuthTicket();
+
+            if (IsServerMode && SteamManager.Initialized)
+            {
+                foreach (ulong peerId in _steamAuthedPeers)
+                {
+                    try { SteamUser.EndAuthSession(new CSteamID(peerId)); } catch { }
+                }
+            }
+            _steamAuthedPeers.Clear();
+            _worldRequestedPeers.Clear();
+            _playerJoinedPeers.Clear();
+
             if (Transport != null)
             {
                 Transport.Dispose();
@@ -116,10 +143,118 @@ namespace RaftDirectTransport
             try
             {
                 if (SteamManager.Initialized && SteamUser.BLoggedOn())
-                    return SteamFriends.GetPersonaName();
+                    return DirectTcpTransport.SanitizePlayerName(SteamFriends.GetPersonaName());
             }
             catch { }
             return "Player";
+        }
+
+        private static byte[] AcquireLocalSteamAuthTicket()
+        {
+            CancelLocalSteamAuthTicket();
+            try
+            {
+                if (SteamManager.Initialized && SteamUser.BLoggedOn())
+                {
+                    byte[] buf = new byte[1024];
+                    var identity = new SteamNetworkingIdentity();
+                    HAuthTicket handle = SteamUser.GetAuthSessionTicket(buf, buf.Length, out uint len, ref identity);
+                    if (handle != HAuthTicket.Invalid && len > 0 && len <= buf.Length)
+                    {
+                        _activeClientAuthTicket = handle;
+                        byte[] ticket = new byte[len];
+                        Buffer.BlockCopy(buf, 0, ticket, 0, (int)len);
+                        return ticket;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                LogError($"[DirectTCP] Failed to acquire Steam auth ticket: {ex.Message}");
+            }
+            return Array.Empty<byte>();
+        }
+
+        private static void CancelLocalSteamAuthTicket()
+        {
+            if (_activeClientAuthTicket != HAuthTicket.Invalid)
+            {
+                try
+                {
+                    if (SteamManager.Initialized)
+                        SteamUser.CancelAuthTicket(_activeClientAuthTicket);
+                }
+                catch { }
+                _activeClientAuthTicket = HAuthTicket.Invalid;
+            }
+        }
+
+        private static AuthVerificationResult VerifyClientSteamAuthFromBgThread(ulong clientSteamId, byte[] ticket)
+        {
+            var result = AuthVerificationResult.Fail("Steam authentication timed out.");
+            using var mre = new ManualResetEventSlim(false);
+
+            _mainThreadActions.Enqueue(() =>
+            {
+                try
+                {
+                    if (!SteamManager.Initialized)
+                    {
+                        if (RequireSteamAuth)
+                        {
+                            result = AuthVerificationResult.Fail("Server requires Steam authentication, but Steam is not initialized on server.");
+                        }
+                        else
+                        {
+                            LogInfo($"[DirectTCP] Warning: Steam not initialized; accepting SteamID {clientSteamId} without ticket (RequireSteamAuth=false).");
+                            result = AuthVerificationResult.Success();
+                        }
+                        return;
+                    }
+
+                    if (ticket == null || ticket.Length == 0)
+                    {
+                        if (RequireSteamAuth)
+                        {
+                            result = AuthVerificationResult.Fail("Missing Steam auth ticket. Launch Raft via Steam.");
+                        }
+                        else
+                        {
+                            result = AuthVerificationResult.Success();
+                        }
+                        return;
+                    }
+
+                    var cSteamId = new CSteamID(clientSteamId);
+                    if (!cSteamId.IsValid())
+                    {
+                        result = AuthVerificationResult.Fail("Invalid SteamID64.");
+                        return;
+                    }
+
+                    EBeginAuthSessionResult authRes = SteamUser.BeginAuthSession(ticket, ticket.Length, cSteamId);
+                    if (authRes == EBeginAuthSessionResult.k_EBeginAuthSessionResultOK)
+                    {
+                        _steamAuthedPeers.Add(clientSteamId);
+                        result = AuthVerificationResult.Success();
+                    }
+                    else
+                    {
+                        result = AuthVerificationResult.Fail($"Steam auth ticket rejected ({authRes}).");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    result = AuthVerificationResult.Fail($"Steam auth verification error: {ex.Message}");
+                }
+                finally
+                {
+                    mre.Set();
+                }
+            });
+
+            mre.Wait(TimeSpan.FromSeconds(5));
+            return result;
         }
 
         public static byte[] SerializeAndCompress(Message message)
@@ -149,7 +284,22 @@ namespace RaftDirectTransport
 
         public static void PumpEvents(Raft_Network net)
         {
+            // Always drain main-thread verification actions
+            while (_mainThreadActions.TryDequeue(out var act))
+            {
+                try { act(); } catch (Exception ex) { LogError($"[DirectTCP] Main-thread action error: {ex.Message}"); }
+            }
+
             if (!IsDirectActive || Transport == null) return;
+
+            // Periodic keepalive (every 15s) to keep healthy connections alive under 60s idle timeout
+            _keepAliveTimer += Time.unscaledDeltaTime;
+            if (_keepAliveTimer >= 15f)
+            {
+                _keepAliveTimer = 0f;
+                if (!IsServerMode && Transport.IsRunning)
+                    Transport.SendKeepAlive();
+            }
 
             while (Transport.TryDequeueEvent(out var ev))
             {
@@ -201,6 +351,13 @@ namespace RaftDirectTransport
 
         private static void HandleServerPeerDisconnected(Raft_Network net, ulong peerId)
         {
+            _worldRequestedPeers.Remove(peerId);
+            _playerJoinedPeers.Remove(peerId);
+            if (_steamAuthedPeers.Remove(peerId) && SteamManager.Initialized)
+            {
+                try { SteamUser.EndAuthSession(new CSteamID(peerId)); } catch { }
+            }
+
             var userId = new Network_UserId(peerId);
             LogInfo($"[DirectTCP] Peer {peerId} disconnected.");
             if (!GameManager.IsLeavingGame)
@@ -254,57 +411,70 @@ namespace RaftDirectTransport
             {
                 byte[] buf = DecompressScratch;
                 int decompLen = LZ4Unity.Decompress(compressed, ref buf);
-                if (decompLen <= 0)
+                if (decompLen <= 0 || decompLen > buf.Length)
                 {
-                    LogError($"[DirectTCP] LZ4 decompress returned {decompLen} bytes from {senderId}");
+                    LogError($"[DirectTCP] LZ4 decompress returned invalid length {decompLen} from {senderId}");
                     return;
                 }
 
-                FastBufferReader reader = new FastBufferReader(buf, Allocator.Temp, decompLen);
-                if (!reader.TryBeginRead(decompLen))
+                using (FastBufferReader reader = new FastBufferReader(buf, Allocator.Temp, decompLen))
                 {
-                    LogError($"[DirectTCP] FastBufferReader.TryBeginRead({decompLen}) failed");
-                    return;
-                }
-
-                Message message = FastMessageDeserializer.DeserializeMessage<Message>(reader);
-                if (message == null) return;
-
-                var remoteId = new Network_UserId(senderId);
-                if (message.Type == Messages.Compound)
-                {
-                    var compound = message as Message_Compound;
-                    if (compound?.messages != null)
+                    if (!reader.TryBeginRead(decompLen))
                     {
-                        foreach (Message sub in compound.messages)
-                        {
-                            if (sub != null) DispatchDirectMessage(net, sub, remoteId);
-                        }
+                        LogError($"[DirectTCP] FastBufferReader.TryBeginRead({decompLen}) failed");
+                        return;
                     }
-                    return;
-                }
 
-                DispatchDirectMessage(net, message, remoteId);
+                    Message message = FastMessageDeserializer.DeserializeMessage<Message>(reader);
+                    if (message == null) return;
+
+                    var remoteId = new Network_UserId(senderId);
+                    if (message.Type == Messages.Compound)
+                    {
+                        var compound = message as Message_Compound;
+                        if (compound?.messages != null)
+                        {
+                            foreach (Message sub in compound.messages)
+                            {
+                                if (sub != null) DispatchDirectMessage(net, sub, remoteId);
+                            }
+                        }
+                        return;
+                    }
+
+                    DispatchDirectMessage(net, message, remoteId);
+                }
             }
             catch (Exception ex)
             {
-                LogError($"[DirectTCP] Error handling packet from {senderId}: {ex}");
+                LogError($"[DirectTCP] Error handling packet from {senderId}: {ex.Message}");
             }
         }
 
         private static void DispatchDirectMessage(Raft_Network net, Message message, Network_UserId fromId)
         {
             bool isHost = Raft_Network.IsHost;
-            bool connectedToHost = (bool)F_connectedToHost.GetValue(net);
 
             switch (message.Type)
             {
                 case Messages.KickUser:
+                    // SECURITY: Only clients may accept KickUser from the server!
+                    if (isHost)
+                    {
+                        LogError($"[DirectTCP] Security: Ignored unauthorized KickUser message from client {fromId.Id}.");
+                        return;
+                    }
                     M_ForceLeaveSession.Invoke(net, new object[] { LeaveSessionReason.Blocked, 0 });
                     return;
 
                 case Messages.InitiateResult:
                 {
+                    // SECURITY: Only clients may accept InitiateResult from the server!
+                    if (isHost)
+                    {
+                        LogError($"[DirectTCP] Security: Ignored unauthorized InitiateResult message from client {fromId.Id}.");
+                        return;
+                    }
                     var res = message as Message_InitiateConnectionResult;
                     if (res != null && !GameManager.IsLeavingGame)
                     {
@@ -321,6 +491,12 @@ namespace RaftDirectTransport
 
                 case Messages.NetworkVersion:
                 {
+                    // SECURITY: Only clients may be disconnected by server's NetworkVersion check!
+                    if (isHost)
+                    {
+                        LogError($"[DirectTCP] Security: Ignored unauthorized NetworkVersion message from client {fromId.Id}.");
+                        return;
+                    }
                     var nv = message as Message_NetworkVersion;
                     if (nv != null && !GameManager.IsLeavingGame && nv.version != Raft_Network.Version)
                     {
@@ -333,6 +509,12 @@ namespace RaftDirectTransport
                 case Messages.RequestWorld:
                     if (isHost)
                     {
+                        // SECURITY: Prevent repeated RequestWorld amplification DoS
+                        if (!_worldRequestedPeers.Add(fromId.Id))
+                        {
+                            LogError($"[DirectTCP] Security: Ignored duplicate RequestWorld from client {fromId.Id}.");
+                            return;
+                        }
                         LogInfo($"[DirectTCP] Sending world snapshot to SteamID {fromId.Id}...");
                         net.StartCoroutine((IEnumerator)M_SendWorld.Invoke(net, new object[] { fromId }));
                     }
@@ -343,6 +525,14 @@ namespace RaftDirectTransport
                     var pj = message as Message_PlayerJoined;
                     if (pj != null && isHost)
                     {
+                        if (!_playerJoinedPeers.Add(fromId.Id))
+                        {
+                            LogError($"[DirectTCP] Security: Ignored duplicate PlayerJoined from client {fromId.Id}.");
+                            return;
+                        }
+                        if (pj.characterSettings != null)
+                            pj.characterSettings.Name = DirectTcpTransport.SanitizePlayerName(pj.characterSettings.Name);
+
                         LogInfo($"[DirectTCP] PlayerJoined from SteamID {fromId.Id} ('{pj.characterSettings?.Name}')");
                         net.SendP2P(fromId, new Message_NetworkVersion(Messages.NetworkVersion, Raft_Network.Version), EP2PSend.k_EP2PSendReliable, NetworkChannel.Channel_Session);
                         if (SceneManager.GetActiveScene().name == Raft_Network.GameSceneName)
@@ -390,7 +580,9 @@ namespace RaftDirectTransport
                 GameManager.Password ?? "",
                 ConfiguredMaxPlayers,
                 () => GameManager.GameMode,
-                () => GameManager.FriendlyFire);
+                () => GameManager.FriendlyFire,
+                VerifyClientSteamAuthFromBgThread);
+            OnServerTransportStarted?.Invoke(Transport);
 
             var startScene = (Scene)F_startScene.GetValue(__instance);
             if (startScene.name != Raft_Network.GameSceneName)

@@ -21,6 +21,7 @@ namespace RaftDirectClient
 
         private ConfigEntry<string> _cfgHost;
         private ConfigEntry<int> _cfgPort;
+        private ConfigEntry<bool> _cfgRememberPassword;
         private ConfigEntry<string> _cfgPassword;
         private ConfigEntry<KeyCode> _cfgToggleKey;
         private ConfigEntry<KeyCode> _cfgCheatPanelKey;
@@ -41,7 +42,8 @@ namespace RaftDirectClient
 
             _cfgHost = Config.Bind("DirectConnect", "LastHost", "127.0.0.1", "Last connected server IP or hostname.");
             _cfgPort = Config.Bind("DirectConnect", "LastPort", 27015, "Last connected server TCP port.");
-            _cfgPassword = Config.Bind("DirectConnect", "LastPassword", "", "Optional server password.");
+            _cfgRememberPassword = Config.Bind("DirectConnect", "RememberPassword", false, "Save server password in plaintext config file (disabled by default for security).");
+            _cfgPassword = Config.Bind("DirectConnect", "LastPassword", "", "Optional server password (only saved when RememberPassword=true).");
             _cfgToggleKey = Config.Bind("UI", "ToggleKey", KeyCode.F8, "Hotkey to toggle the Direct Connect overlay in Main Menu.");
             _cfgCheatPanelKey = Config.Bind("UI", "CheatPanelKey", KeyCode.F9, "Hotkey to toggle the in-game Admin Cheat Control Panel.");
             _cfgShowMenuButton = Config.Bind("UI", "ShowMenuButton", true, "Show a small Direct Connect button in the Main Menu.");
@@ -56,7 +58,7 @@ namespace RaftDirectClient
             go.hideFlags = HideFlags.HideAndDontSave;
             DontDestroyOnLoad(go);
             var ui = go.AddComponent<DirectConnectUI>();
-            ui.Init(_cfgHost, _cfgPort, _cfgPassword, _cfgToggleKey, _cfgShowMenuButton);
+            ui.Init(_cfgHost, _cfgPort, _cfgRememberPassword, _cfgPassword, _cfgToggleKey, _cfgShowMenuButton);
             var cheatUi = go.AddComponent<CheatPanelUI>();
             cheatUi.Init(_cfgCheatPanelKey);
 
@@ -78,6 +80,7 @@ namespace RaftDirectClient
     {
         private ConfigEntry<string> _cfgHost;
         private ConfigEntry<int> _cfgPort;
+        private ConfigEntry<bool> _cfgRememberPassword;
         private ConfigEntry<string> _cfgPassword;
         private ConfigEntry<KeyCode> _cfgToggleKey;
         private ConfigEntry<bool> _cfgShowMenuButton;
@@ -93,19 +96,21 @@ namespace RaftDirectClient
         public void Init(
             ConfigEntry<string> host,
             ConfigEntry<int> port,
+            ConfigEntry<bool> rememberPassword,
             ConfigEntry<string> password,
             ConfigEntry<KeyCode> toggleKey,
             ConfigEntry<bool> showButton)
         {
             _cfgHost = host;
             _cfgPort = port;
+            _cfgRememberPassword = rememberPassword;
             _cfgPassword = password;
             _cfgToggleKey = toggleKey;
             _cfgShowMenuButton = showButton;
 
             _hostInput = host.Value ?? "127.0.0.1";
             _portInput = port.Value.ToString();
-            _passwordInput = password.Value ?? "";
+            _passwordInput = rememberPassword.Value ? (password.Value ?? "") : "";
 
             // Check optional CLI auto-connect: -direct-connect ip:port [-direct-password pw]
             _autoConnectTarget = GetCliValue("-direct-connect");
@@ -247,7 +252,7 @@ namespace RaftDirectClient
 
             _cfgHost.Value = host;
             _cfgPort.Value = port;
-            _cfgPassword.Value = _passwordInput ?? "";
+            _cfgPassword.Value = _cfgRememberPassword.Value ? (_passwordInput ?? "") : "";
 
             DirectTransportManager.StartDirectClientJoin(host, port, _passwordInput ?? "");
         }

@@ -55,7 +55,7 @@ namespace RaftDedicated
             DirectTransportManager.LogError = msg => Log.LogError(msg);
             if (ServerConfig.IsDirectTransport)
             {
-                DirectTransportManager.EnableDirectServer(ServerConfig.DirectPort, ServerConfig.MaxPlayers);
+                DirectTransportManager.EnableDirectServer(ServerConfig.DirectPort, ServerConfig.MaxPlayers, ServerConfig.RequireSteamAuth);
             }
 
             _harmony = new Harmony(PluginGuid);
