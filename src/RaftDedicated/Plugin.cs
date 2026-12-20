@@ -36,7 +36,7 @@ namespace RaftDedicated
             Log.LogInfo($"  World: '{ServerConfig.WorldName}' | Mode: {ServerConfig.GameMode}");
             Log.LogInfo($"  Transport: {ServerConfig.Transport.ToUpperInvariant()}" +
                         (ServerConfig.IsDirectTransport ? $" (TCP 0.0.0.0:{ServerConfig.DirectPort}, MaxPlayers={ServerConfig.MaxPlayers})" : $" (JoinAuth={ServerConfig.JoinAuth}, Crossplay={ServerConfig.Crossplay})"));
-            Log.LogInfo($"  TargetFPS: {ServerConfig.TargetFps} | PauseWhenEmpty: {ServerConfig.PauseWhenEmpty}");
+            Log.LogInfo($"  TargetFPS: {ServerConfig.TargetFps} | IdleFPS: {ServerConfig.IdleFps} | PauseWhenEmpty: {ServerConfig.PauseWhenEmpty} | LowMemory: {ServerConfig.LowMemoryMode}");
             if (!string.IsNullOrWhiteSpace(ServerConfig.SavePath))
                 Log.LogInfo($"  Custom SavePath: {ServerConfig.SavePath}");
             Log.LogInfo("====================================================");

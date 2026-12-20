@@ -204,8 +204,11 @@ namespace RaftDedicated
         private static void GameManager_Update_Postfix()
         {
             if (!IsActive) return;
-            int target = Plugin.ServerConfig.TargetFps;
-            if (GameManager.targetFrameRate != target)
+            HeadlessPerformancePatches.IsSimulationPaused = Time.timeScale == 0f;
+            int target = Plugin.Controller != null
+                ? Plugin.Controller.ActiveTargetFps
+                : Plugin.ServerConfig.TargetFps;
+            if (GameManager.targetFrameRate != target || Application.targetFrameRate != target)
             {
                 GameManager.targetFrameRate = target;
                 Application.targetFrameRate = target;

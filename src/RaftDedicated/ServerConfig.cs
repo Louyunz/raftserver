@@ -21,6 +21,9 @@ namespace RaftDedicated
         public bool RequireSteamAuth { get; set; } = true;
         public bool IsDirectTransport => string.Equals(Transport, "direct", StringComparison.OrdinalIgnoreCase);
         public int TargetFps { get; set; } = 30;
+        public int IdleFps { get; set; } = 4;
+        public bool LowMemoryMode { get; set; } = true;
+        public bool IdleGcEnabled { get; set; } = true;
         public int AutoSaveMinutes { get; set; } = 10;
         public bool PauseWhenEmpty { get; set; } = false;
         public bool HideHostPlayer { get; set; } = true;
@@ -64,6 +67,12 @@ namespace RaftDedicated
 
             var fpsEntry = cfg.Bind("Performance", "TargetFps", 30,
                 "Server simulation tick rate / target FPS (recommended: 20-60).");
+            var idleFpsEntry = cfg.Bind("Performance", "IdleFps", 4,
+                "Reduced target FPS while the server is paused/empty (recommended: 2-6) to minimize idle CPU usage.");
+            var lowMemEntry = cfg.Bind("Performance", "LowMemoryMode", true,
+                "Enable aggressive headless memory & render stripping (lowest QualitySettings, skip MeshCombiner, disable render-only components, clear lightmaps).");
+            var idleGcEntry = cfg.Bind("Performance", "IdleGcEnabled", true,
+                "Trigger Resources.UnloadUnusedAssets() + GC after world boot and when transitioning to empty-idle state.");
             var autoSaveEntry = cfg.Bind("Performance", "AutoSaveMinutes", 10,
                 "Auto-save interval in minutes (0 to disable extra timer).");
             var pauseEmptyEntry = cfg.Bind("Performance", "PauseWhenEmpty", false,
@@ -92,6 +101,9 @@ namespace RaftDedicated
             c.MaxPlayers = ParseInt(GetOverride("-max-players", "RAFT_MAX_PLAYERS", maxPlayersEntry.Value.ToString()), 10, 1, 64);
             c.RequireSteamAuth = ParseBool(GetOverride("-require-steam-auth", "RAFT_REQUIRE_STEAM_AUTH", requireSteamAuthEntry.Value.ToString()), requireSteamAuthEntry.Value);
             c.TargetFps = ParseInt(GetOverride("-fps", "RAFT_FPS", fpsEntry.Value.ToString()), 30, 5, 120);
+            c.IdleFps = ParseInt(GetOverride("-idle-fps", "RAFT_IDLE_FPS", idleFpsEntry.Value.ToString()), 4, 2, 30);
+            c.LowMemoryMode = ParseBool(GetOverride("-low-memory", "RAFT_LOW_MEMORY", lowMemEntry.Value.ToString()), lowMemEntry.Value);
+            c.IdleGcEnabled = ParseBool(GetOverride("-idle-gc", "RAFT_IDLE_GC", idleGcEntry.Value.ToString()), idleGcEntry.Value);
             c.AutoSaveMinutes = ParseInt(GetOverride("-autosave", "RAFT_AUTOSAVE_MINUTES", autoSaveEntry.Value.ToString()), 10, 0, 1440);
             c.PauseWhenEmpty = ParseBool(GetOverride("-pause-empty", "RAFT_PAUSE_EMPTY", pauseEmptyEntry.Value.ToString()), pauseEmptyEntry.Value);
             c.HideHostPlayer = ParseBool(GetOverride("-hide-host", "RAFT_HIDE_HOST", hideHostEntry.Value.ToString()), hideHostEntry.Value);

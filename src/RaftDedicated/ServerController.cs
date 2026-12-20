@@ -9,6 +9,7 @@ using RaftDirectTransport;
 using Steamworks;
 using UnityEngine;
 using UnityEngine.AzureSky;
+using UnityEngine.Profiling;
 using UnityEngine.SceneManagement;
 
 namespace RaftDedicated
@@ -87,6 +88,28 @@ namespace RaftDedicated
             _statusDirty = true;
         }
 
+        public int ActiveTargetFps
+        {
+            get
+            {
+                int target = Plugin.ServerConfig.TargetFps;
+                if (_state == BootState.Running && (_manualPause || _isPausedByEmpty || Time.timeScale == 0f))
+                    return Mathf.Clamp(Plugin.ServerConfig.IdleFps, 2, target);
+                return target;
+            }
+        }
+
+        private void ApplyActiveTargetFps()
+        {
+            HeadlessPerformancePatches.IsSimulationPaused = Time.timeScale == 0f;
+            int target = ActiveTargetFps;
+            if (GameManager.targetFrameRate != target || Application.targetFrameRate != target)
+            {
+                GameManager.targetFrameRate = target;
+                Application.targetFrameRate = target;
+            }
+        }
+
         private IEnumerator BootSequence()
         {
             bool isDirect = Plugin.ServerConfig.IsDirectTransport;
@@ -117,6 +140,8 @@ namespace RaftDedicated
             string steamId = SteamManager.Initialized ? SteamUser.GetSteamID().m_SteamID.ToString() : "(none)";
             Plugin.Log.LogInfo($"[Boot] Ready! Transport={Plugin.ServerConfig.Transport}, SteamID={steamId}");
 
+            HeadlessPerformancePatches.ApplyHeadlessQualitySettings();
+
             _state = BootState.LoadingWorld;
             WriteStatusFile("loading_world");
 
@@ -137,6 +162,9 @@ namespace RaftDedicated
             }
 
             _state = BootState.Running;
+            HeadlessPerformancePatches.ApplyHeadlessQualitySettings();
+            HeadlessPerformancePatches.StripSceneVisuals(SceneManager.GetActiveScene());
+            HeadlessPerformancePatches.RequestMemoryTrim("post-boot", force: true);
             ResetPerfMonitor(suppressSeconds: 5.0);
             Plugin.Log.LogInfo("====================================================");
             Plugin.Log.LogInfo($"[READY] Raft Dedicated Server is LIVE!");
@@ -328,6 +356,7 @@ namespace RaftDedicated
             if (_manualPause)
             {
                 if (Time.timeScale != 0f) Time.timeScale = 0f;
+                ApplyActiveTargetFps();
                 return;
             }
 
@@ -338,14 +367,17 @@ namespace RaftDedicated
             {
                 _isPausedByEmpty = true;
                 Time.timeScale = 0f;
-                Plugin.Log.LogInfo("[Sim] 0 remote players online — world simulation paused.");
+                ApplyActiveTargetFps();
+                Plugin.Log.LogInfo($"[Sim] 0 remote players online — world simulation paused (IdleFPS={ActiveTargetFps}).");
+                HeadlessPerformancePatches.RequestMemoryTrim("empty-idle");
                 _statusDirty = true;
             }
             else if (remoteCount > 0 && _isPausedByEmpty)
             {
                 _isPausedByEmpty = false;
                 Time.timeScale = Mathf.Clamp(CheatSyncManager.State.GameTimeScale, 0.1f, 5f);
-                Plugin.Log.LogInfo($"[Sim] {remoteCount} player(s) online — world simulation resumed.");
+                ApplyActiveTargetFps();
+                Plugin.Log.LogInfo($"[Sim] {remoteCount} player(s) online — world simulation resumed (TargetFPS={ActiveTargetFps}).");
                 _statusDirty = true;
             }
         }
@@ -375,9 +407,37 @@ namespace RaftDedicated
             try { _perfLastCpuTime = Process.GetCurrentProcess().TotalProcessorTime; } catch { }
         }
 
+        private static double MeasureMemoryMb()
+        {
+            try
+            {
+                long ws = Process.GetCurrentProcess().WorkingSet64;
+                if (ws > 0)
+                    return ws / (1024.0 * 1024.0);
+            }
+            catch { }
+
+            try
+            {
+                long unityAlloc = Profiler.GetTotalAllocatedMemoryLong();
+                if (unityAlloc > 0)
+                    return unityAlloc / (1024.0 * 1024.0);
+            }
+            catch { }
+
+            return GC.GetTotalMemory(false) / (1024.0 * 1024.0);
+        }
+
         private void MonitorServerPerformance()
         {
             bool isPaused = Time.timeScale == 0f;
+            long nowTicks = Stopwatch.GetTimestamp();
+            if (_perfLastFrameTicks == 0)
+            {
+                ResetPerfMonitor(suppressSeconds: 2.0);
+                return;
+            }
+
             if (isPaused)
             {
                 _perfWasPaused = true;
@@ -386,19 +446,38 @@ namespace RaftDedicated
                     _loadLevel = LoadLevel.Normal;
                     _statusDirty = true;
                 }
+
+                _perfWindowFrames++;
+                _perfLastFrameTicks = nowTicks;
+                double pausedWindowSec = (nowTicks - _perfWindowStartTicks) / (double)Stopwatch.Frequency;
+                if (pausedWindowSec >= 2.0)
+                {
+                    double pausedCpu = 0.0;
+                    try
+                    {
+                        TimeSpan curCpu = Process.GetCurrentProcess().TotalProcessorTime;
+                        double cpuDeltaMs = (curCpu - _perfLastCpuTime).TotalMilliseconds;
+                        _perfLastCpuTime = curCpu;
+                        pausedCpu = Math.Max(0.0, cpuDeltaMs / (pausedWindowSec * 1000.0) * 100.0);
+                    }
+                    catch { }
+
+                    _lastActualFps = _perfWindowFrames / pausedWindowSec;
+                    _lastAvgFrameMs = (pausedWindowSec * 1000.0) / Math.Max(1, _perfWindowFrames);
+                    _lastMaxFrameMs = _lastAvgFrameMs;
+                    _lastCpuCorePct = pausedCpu;
+                    _lastMemMb = MeasureMemoryMb();
+
+                    _perfWindowStartTicks = nowTicks;
+                    _perfWindowFrames = 0;
+                    _perfWindowMaxFrameMs = 0;
+                }
                 return;
             }
 
             if (_perfWasPaused)
             {
                 _perfWasPaused = false;
-                ResetPerfMonitor(suppressSeconds: 2.0);
-                return;
-            }
-
-            long nowTicks = Stopwatch.GetTimestamp();
-            if (_perfLastFrameTicks == 0)
-            {
                 ResetPerfMonitor(suppressSeconds: 2.0);
                 return;
             }
@@ -428,7 +507,6 @@ namespace RaftDedicated
             double maxFrameMs = _perfWindowMaxFrameMs;
 
             double cpuCorePct = 0.0;
-            double memMb = GC.GetTotalMemory(false) / (1024.0 * 1024.0);
             try
             {
                 var proc = Process.GetCurrentProcess();
@@ -436,9 +514,9 @@ namespace RaftDedicated
                 double cpuDeltaMs = (curCpu - _perfLastCpuTime).TotalMilliseconds;
                 _perfLastCpuTime = curCpu;
                 cpuCorePct = Math.Max(0.0, cpuDeltaMs / (windowSec * 1000.0) * 100.0);
-                memMb = proc.WorkingSet64 / (1024.0 * 1024.0);
             }
             catch { }
+            double memMb = MeasureMemoryMb();
 
             _lastActualFps = actualFps;
             _lastAvgFrameMs = avgFrameMs;
@@ -752,25 +830,35 @@ namespace RaftDedicated
                 case "pause":
                     _manualPause = true;
                     Time.timeScale = 0f;
+                    ApplyActiveTargetFps();
                     _statusDirty = true;
-                    return "Simulation paused (Time.timeScale = 0).";
+                    return $"Simulation paused (Time.timeScale = 0, IdleFPS = {ActiveTargetFps}).";
 
                 case "resume":
                     _manualPause = false;
                     _isPausedByEmpty = false;
                     Time.timeScale = Mathf.Clamp(CheatSyncManager.State.GameTimeScale, 0.1f, 5f);
+                    ApplyActiveTargetFps();
                     _statusDirty = true;
-                    return $"Simulation resumed (Time.timeScale = {Time.timeScale:F2}).";
+                    return $"Simulation resumed (Time.timeScale = {Time.timeScale:F2}, TargetFPS = {ActiveTargetFps}).";
 
                 case "fps":
                 {
                     if (!int.TryParse(arg, out int fps) || fps < 5 || fps > 120)
                         return "Usage: fps <5-120>";
                     Plugin.ServerConfig.TargetFps = fps;
-                    GameManager.targetFrameRate = fps;
-                    Application.targetFrameRate = fps;
-                    return $"Target FPS set to {fps}.";
+                    ApplyActiveTargetFps();
+                    return $"Target FPS set to {fps} (active now: {ActiveTargetFps}).";
                 }
+
+                case "gc":
+                case "trim":
+                    HeadlessPerformancePatches.RequestMemoryTrim("rcon", force: true);
+                    return $"Memory trim requested (current reported: {MeasureMemoryMb():F0} MB).";
+
+                case "mem":
+                case "memory":
+                    return HeadlessPerformancePatches.GetMemoryBreakdownReport();
 
                 case "wave":
                 case "waves":

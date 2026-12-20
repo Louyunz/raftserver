@@ -37,7 +37,9 @@ namespace RaftDirectTransport
         public static Action OnPeersChanged;
         public static Action<DirectTcpTransport> OnServerTransportStarted;
 
-        private static readonly byte[] DecompressScratch = new byte[10485760];
+        private static byte[] _decompressScratch;
+        private static byte[] DecompressScratch => _decompressScratch ??= new byte[10485760];
+        [ThreadStatic] private static byte[] _compressScratch;
         private static readonly ConcurrentQueue<Action> _mainThreadActions = new ConcurrentQueue<Action>();
         private static readonly HashSet<ulong> _worldRequestedPeers = new HashSet<ulong>();
         private static readonly HashSet<ulong> _playerJoinedPeers = new HashSet<ulong>();
@@ -264,7 +266,20 @@ namespace RaftDirectTransport
                 message.SerializeFast(writer);
                 byte[] raw = writer.ToArray();
                 int bound = LZ4Unity.CompressBound(raw.Length);
-                byte[] comp = new byte[bound];
+                byte[] comp;
+                if (bound <= 2 * 1024 * 1024)
+                {
+                    if (_compressScratch == null || _compressScratch.Length < bound)
+                    {
+                        int newSize = Math.Max(4096, bound);
+                        _compressScratch = new byte[newSize];
+                    }
+                    comp = _compressScratch;
+                }
+                else
+                {
+                    comp = new byte[bound];
+                }
                 int compLen = LZ4Unity.Compress(raw, ref comp);
                 byte[] result = new byte[compLen];
                 Buffer.BlockCopy(comp, 0, result, 0, compLen);
