@@ -328,6 +328,10 @@ namespace RaftDirectTransport
                         HandleServerPeerDisconnected(net, ev.PeerId);
                         break;
 
+                    case DirectEventType.RemotePeerDisconnected:
+                        HandleRemotePeerDisconnected(net, ev.PeerId);
+                        break;
+
                     case DirectEventType.ClientHandshakeCompleted:
                         HandleClientHandshake(net, ev);
                         break;
@@ -378,8 +382,21 @@ namespace RaftDirectTransport
             if (!GameManager.IsLeavingGame)
             {
                 M_OnDisconnect.Invoke(net, new object[] { userId, DisconnectReason.SelfDisconnected, true });
+                Transport?.BroadcastPeerDisconnected(peerId);
             }
             OnPeersChanged?.Invoke();
+        }
+
+        private static void HandleRemotePeerDisconnected(Raft_Network net, ulong peerId)
+        {
+            if (IsServerMode || peerId == 0 || peerId == ReservedServerHostId) return;
+
+            var userId = new Network_UserId(peerId);
+            LogInfo($"[DirectTCP] Remote peer {peerId} disconnected — cleaning up player.");
+            if (!GameManager.IsLeavingGame && net != null && net.remoteUsers != null && net.remoteUsers.ContainsKey(userId))
+            {
+                M_OnDisconnect.Invoke(net, new object[] { userId, DisconnectReason.SelfDisconnected, false });
+            }
         }
 
         private static void HandleClientHandshake(Raft_Network net, DirectTransportEvent ev)
@@ -740,6 +757,45 @@ namespace RaftDirectTransport
                 networkPlayer.RetrieveAvatar(steamID.Id, Raft_Network.WorldHasBeenRecieved);
             }
             return false;
+        }
+
+        [HarmonyPatch(typeof(Raft_Network), "AddPlayer", new[] { typeof(Message_Player_Create) })]
+        [HarmonyPrefix]
+        private static void AddPlayer_Message_Prefix(Raft_Network __instance, Message_Player_Create msg)
+        {
+            if (!IsDirectActive || IsServerMode || msg == null || __instance?.remoteUsers == null) return;
+
+            if (__instance.remoteUsers.TryGetValue(msg.UserId, out var existing) && existing != null)
+            {
+                if (existing.BehaviourIndex == msg.BehaviourIndex) return;
+
+                LogInfo($"[DirectTCP] Replacing stale player {msg.UserId.Id} (old BehaviourIndex={existing.BehaviourIndex}, new={msg.BehaviourIndex}) to prevent desync.");
+                try
+                {
+                    if (existing.RessurectComponent != null && existing.RessurectComponent.IsCarrying)
+                        existing.RessurectComponent.StopCarryingPlayer(true);
+
+                    NetworkUpdateManager.RemoveBehaviour(existing);
+                    var netComponents = existing.GetComponentsInChildren<MonoBehaviour_ID_Network>(true);
+                    foreach (var nc in netComponents)
+                    {
+                        if (nc is MonoBehaviour_Network netBehaviour)
+                            NetworkUpdateManager.RemoveBehaviour(netBehaviour);
+                        else
+                            NetworkIDManager.RemoveNetworkID(nc);
+                    }
+                    UnityEngine.Object.Destroy(existing.gameObject);
+                }
+                catch (Exception ex)
+                {
+                    LogError($"[DirectTCP] Error cleaning up stale player {msg.UserId.Id}: {ex.Message}");
+                }
+                __instance.remoteUsers.Remove(msg.UserId);
+            }
+            else if (__instance.remoteUsers.ContainsKey(msg.UserId))
+            {
+                __instance.remoteUsers.Remove(msg.UserId);
+            }
         }
 
         [HarmonyPatch(typeof(Raft_Network), "AddPlayer", new[] { typeof(Message_Player_Create) })]

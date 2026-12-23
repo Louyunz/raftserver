@@ -27,6 +27,7 @@ namespace RaftDirectTransport
     {
         ServerPeerConnected,
         ServerPeerDisconnected,
+        RemotePeerDisconnected,
         ClientHandshakeCompleted,
         ClientDisconnected,
         DataReceived,
@@ -79,6 +80,7 @@ namespace RaftDirectTransport
         private const byte FrameCheatCommand = 0x06;
         private const byte FrameCheatReply = 0x07;
         private const byte FrameServerChallenge = 0x08;
+        private const byte FramePeerDisconnected = 0x09;
 
         private sealed class PeerConnection
         {
@@ -301,6 +303,17 @@ namespace RaftDirectTransport
             {
                 foreach (var kv in _peers)
                     SendFrameSafe(kv.Value, FrameKeepAlive, Array.Empty<byte>());
+            }
+        }
+
+        public void BroadcastPeerDisconnected(ulong disconnectedPeerId)
+        {
+            if (!_running || !IsServer || disconnectedPeerId == 0) return;
+            byte[] payload = BitConverter.GetBytes(disconnectedPeerId);
+            foreach (var kv in _peers)
+            {
+                if (kv.Key == disconnectedPeerId) continue;
+                SendFrameSafe(kv.Value, FramePeerDisconnected, payload);
             }
         }
 
@@ -579,13 +592,13 @@ namespace RaftDirectTransport
             {
                 if (peer != null)
                 {
-                    _peers.TryRemove(peer.PeerId, out _);
                     ClosePeer(peer);
                     TryEnqueueEvent(new DirectTransportEvent
                     {
                         Type = DirectEventType.ServerPeerDisconnected,
                         PeerId = peer.PeerId
                     }, isCritical: true);
+                    _peers.TryRemove(peer.PeerId, out _);
                 }
                 else
                 {
@@ -743,6 +756,15 @@ namespace RaftDirectTransport
                             PeerId = hostId,
                             Payload = data
                         }, isCritical: false);
+                    }
+                    else if (frameType == FramePeerDisconnected && data.Length == 8)
+                    {
+                        ulong disconnectedId = BitConverter.ToUInt64(data, 0);
+                        TryEnqueueEvent(new DirectTransportEvent
+                        {
+                            Type = DirectEventType.RemotePeerDisconnected,
+                            PeerId = disconnectedId
+                        }, isCritical: true);
                     }
                 }
             }
